@@ -2134,6 +2134,187 @@ export function createApiRouter(): Router {
   // =========================================================================
   // 9. MONTHLY SUBSCRIPTIONS (monthly_fees)
   // =========================================================================
+  router.get('/subscriptions/lookup', requireAuth, requireRoles('admin', 'accountant'), (req, res) => {
+    const qrToken = cleanText(req.query.qr_token, 120);
+    const studentCode = cleanText(req.query.student_code, 60).toUpperCase();
+    const studentIdParam = req.query.student_id ? Number(req.query.student_id) : null;
+    const ensureCurrentMonth = req.query.ensure_current_month === '1' || req.query.ensure_current_month === 'true';
+
+    if (!qrToken && !studentCode && !studentIdParam) {
+      res.status(400).json({error: 'يرجى مسح رمز الـ QR أو إدخال كود الطالب.'});
+      return;
+    }
+
+    let studentRow:
+      | {
+          id: number;
+          student_code: string;
+          full_name: string;
+          phone: string;
+          parent_phone: string;
+          stage: string;
+          grade: string;
+          school_name: string;
+          address: string;
+          photo_data: string;
+          status: string;
+          custom_monthly_fee: number | null;
+          notes: string;
+          created_at: string;
+          approved_at: string | null;
+        }
+      | undefined;
+
+    if (studentIdParam && Number.isFinite(studentIdParam)) {
+      studentRow = db
+        .prepare(
+          `SELECT id, student_code, full_name, phone, parent_phone, stage, grade, school_name, address,
+                  photo_data, status, custom_monthly_fee, notes, created_at, approved_at
+           FROM students WHERE id = ?`
+        )
+        .get(studentIdParam) as typeof studentRow;
+    } else if (qrToken) {
+      studentRow = db
+        .prepare(
+          `SELECT id, student_code, full_name, phone, parent_phone, stage, grade, school_name, address,
+                  photo_data, status, custom_monthly_fee, notes, created_at, approved_at
+           FROM students WHERE qr_token = ? OR UPPER(student_code) = ?`
+        )
+        .get(qrToken, qrToken.toUpperCase()) as typeof studentRow;
+    } else if (studentCode) {
+      studentRow = db
+        .prepare(
+          `SELECT id, student_code, full_name, phone, parent_phone, stage, grade, school_name, address,
+                  photo_data, status, custom_monthly_fee, notes, created_at, approved_at
+           FROM students WHERE UPPER(student_code) = ?`
+        )
+        .get(studentCode) as typeof studentRow;
+    }
+
+    if (!studentRow) {
+      res.status(404).json({error: 'لم يتم العثور على طالب مطابق لرمز الـ QR أو الكود المدخل.'});
+      return;
+    }
+
+    if (studentRow.status === 'archived' || studentRow.status === 'rejected') {
+      res.status(400).json({error: 'حساب هذا الطالب غير نشط (مؤرشف أو مرفوض) ولا يمكن تحصيل اشتراكات له.'});
+      return;
+    }
+
+    const currentMonth = getCurrentBillingMonth();
+    const groups = db
+      .prepare(
+        `SELECT sg.id as enrollment_id, sg.group_id, sg.custom_monthly_fee, sg.enrolled_at,
+                g.name as group_name, g.days_of_week, g.start_time, g.end_time, g.monthly_fee, g.status as group_status,
+                t.id as teacher_id, t.full_name as teacher_name, t.subject
+         FROM student_groups sg
+         JOIN groups g ON g.id = sg.group_id
+         JOIN teachers t ON t.id = g.teacher_id
+         WHERE sg.student_id = ? AND sg.status = 'active' AND g.status != 'archived'
+         ORDER BY g.name ASC`
+      )
+      .all(studentRow.id) as Array<{
+      enrollment_id: number;
+      group_id: number;
+      custom_monthly_fee: number | null;
+      enrolled_at: string;
+      group_name: string;
+      days_of_week: string;
+      start_time: string;
+      end_time: string;
+      monthly_fee: number;
+      group_status: string;
+      teacher_id: number;
+      teacher_name: string;
+      subject: string;
+    }>;
+
+    // Optionally ensure current month invoice exists for approved student's active groups
+    if (ensureCurrentMonth && studentRow.status === 'approved' && groups.length > 0) {
+      const defaultFee = parsePositiveNumber(getSetting('default_monthly_fee', '300'), 300);
+      db.transaction(() => {
+        for (const g of groups) {
+          if (g.group_status !== 'active') continue;
+          const exists = db
+            .prepare('SELECT id FROM monthly_fees WHERE student_id = ? AND group_id = ? AND billing_month = ?')
+            .get(studentRow!.id, g.group_id, currentMonth);
+          if (!exists) {
+            const baseAmount = g.custom_monthly_fee ?? studentRow!.custom_monthly_fee ?? g.monthly_fee ?? defaultFee;
+            const calc = recalculateMonthlyFeeStatus(baseAmount, 0, 0, 0);
+            db.prepare(
+              `INSERT OR IGNORE INTO monthly_fees (
+                student_id, group_id, billing_month, base_amount, discount_amount,
+                final_amount, paid_amount, remaining_amount, is_exempt, status
+              ) VALUES (?, ?, ?, ?, 0, ?, 0, ?, 0, ?)`
+            ).run(studentRow!.id, g.group_id, currentMonth, baseAmount, calc.final_amount, calc.remaining_amount, calc.status);
+          }
+        }
+      })();
+    }
+
+    const subscriptions = db
+      .prepare(
+        `SELECT mf.*,
+                s.student_code, s.full_name as student_name, s.phone as student_phone,
+                g.name as group_name, g.teacher_id,
+                t.full_name as teacher_name
+         FROM monthly_fees mf
+         JOIN students s ON s.id = mf.student_id
+         JOIN groups g ON g.id = mf.group_id
+         JOIN teachers t ON t.id = g.teacher_id
+         WHERE mf.student_id = ?
+         ORDER BY
+           CASE WHEN mf.status IN ('unpaid', 'partial') THEN 0 ELSE 1 END ASC,
+           mf.billing_month DESC,
+           g.name ASC`
+      )
+      .all(studentRow.id);
+
+    const payments = db
+      .prepare(
+        `SELECT p.*,
+                s.student_code, s.full_name as student_name,
+                g.name as group_name,
+                t.full_name as teacher_name,
+                u.full_name as recorded_by_name,
+                pr.reversal_number, pr.reason as reversal_reason, pr.created_at as reversed_at,
+                mf.final_amount as fee_final_amount, mf.paid_amount as fee_paid_amount, mf.remaining_amount as fee_remaining_amount
+         FROM payments p
+         JOIN students s ON s.id = p.student_id
+         JOIN groups g ON g.id = p.group_id
+         JOIN teachers t ON t.id = p.teacher_id
+         LEFT JOIN users u ON u.id = p.recorded_by
+         LEFT JOIN payment_reversals pr ON pr.payment_id = p.id
+         LEFT JOIN monthly_fees mf ON mf.id = p.monthly_fee_id
+         WHERE p.student_id = ?
+         ORDER BY p.created_at DESC
+         LIMIT 30`
+      )
+      .all(studentRow.id);
+
+    const totals = db
+      .prepare(
+        `SELECT
+          COALESCE((SELECT SUM(final_amount) FROM monthly_fees WHERE student_id = ? AND is_exempt = 0), 0) as total_billed,
+          COALESCE((SELECT SUM(amount) FROM payments WHERE student_id = ? AND is_reversed = 0), 0) as total_paid,
+          COALESCE((SELECT SUM(remaining_amount) FROM monthly_fees WHERE student_id = ? AND status IN ('unpaid', 'partial')), 0) as outstanding_balance`
+      )
+      .get(studentRow.id, studentRow.id, studentRow.id) as {
+      total_billed: number;
+      total_paid: number;
+      outstanding_balance: number;
+    };
+
+    res.json({
+      student: studentRow,
+      groups,
+      subscriptions,
+      payments,
+      totals,
+      currentMonth,
+    });
+  });
+
   router.get('/subscriptions', requireAuth, requireRoles('admin', 'accountant', 'teacher'), (req, res) => {
     const user = req.authUser!;
     const billingMonth = isValidBillingMonth(req.query.billing_month) ? req.query.billing_month : '';
@@ -2318,6 +2499,11 @@ export function createApiRouter(): Router {
     const date = isValidIsoDate(req.query.date) ? req.query.date : '';
     const groupId = req.query.group_id ? Number(req.query.group_id) : null;
     const teacherId = req.query.teacher_id ? Number(req.query.teacher_id) : null;
+    const paymentMethod =
+      typeof req.query.payment_method === 'string' && ['cash', 'bank_transfer', 'other'].includes(req.query.payment_method)
+        ? req.query.payment_method
+        : '';
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status : 'all';
     const search = cleanText(req.query.search, 100);
 
     const conditions: string[] = [];
@@ -2338,6 +2524,15 @@ export function createApiRouter(): Router {
     if (teacherId) {
       conditions.push('p.teacher_id = ?');
       params.push(teacherId);
+    }
+    if (paymentMethod) {
+      conditions.push('p.payment_method = ?');
+      params.push(paymentMethod);
+    }
+    if (statusFilter === 'confirmed') {
+      conditions.push('p.is_reversed = 0');
+    } else if (statusFilter === 'reversed') {
+      conditions.push('p.is_reversed = 1');
     }
     if (search) {
       conditions.push('(s.full_name LIKE ? OR s.student_code LIKE ? OR p.transaction_number LIKE ?)');
@@ -2377,15 +2572,19 @@ export function createApiRouter(): Router {
   router.post('/payments', requireAuth, requireRoles('admin', 'accountant'), (req, res) => {
     const studentId = Number(req.body?.student_id);
     const groupId = Number(req.body?.group_id);
+    const monthlyFeeIdParam = req.body?.monthly_fee_id ? Number(req.body.monthly_fee_id) : null;
     const billingMonth = isValidBillingMonth(req.body?.billing_month)
       ? req.body.billing_month
       : getCurrentBillingMonth();
-    const amount = parsePositiveNumber(req.body?.amount, 0);
+    const rawAmount = Number(req.body?.amount);
+    const amount = Number.isFinite(rawAmount) ? Math.round(rawAmount * 100) / 100 : 0;
     const paymentMethod = ['cash', 'bank_transfer', 'other'].includes(req.body?.payment_method)
       ? req.body.payment_method
       : 'cash';
     const paymentDate = isValidIsoDate(req.body?.payment_date) ? req.body.payment_date : getTodayIsoDate();
     const notes = cleanText(req.body?.notes, 300);
+    const rawIdemKey = cleanText(req.body?.idempotency_key || req.header('Idempotency-Key') || '', 80);
+    const idempotencyKey = /^[a-zA-Z0-9_-]{8,80}$/.test(rawIdemKey) ? rawIdemKey : '';
 
     if (!studentId || !groupId) {
       res.status(400).json({error: 'يرجى اختيار الطالب والمجموعة.'});
@@ -2396,9 +2595,47 @@ export function createApiRouter(): Router {
       return;
     }
 
-    const student = db.prepare('SELECT id, student_code, full_name, custom_monthly_fee FROM students WHERE id = ?').get(
-      studentId
-    ) as {id: number; student_code: string; full_name: string; custom_monthly_fee: number | null} | undefined;
+    // Idempotency guard: prevent duplicate execution on double-click or retry
+    if (idempotencyKey) {
+      const existingAudit = db
+        .prepare(
+          `SELECT entity_id FROM audit_logs
+           WHERE action = 'RECORD_PAYMENT' AND details_json LIKE ?
+           ORDER BY id DESC LIMIT 1`
+        )
+        .get(`%"idempotency_key":"${idempotencyKey}"%`) as {entity_id: string} | undefined;
+
+      if (existingAudit?.entity_id) {
+        const existingPayment = db
+          .prepare(
+            `SELECT p.*,
+                    s.student_code, s.full_name as student_name,
+                    g.name as group_name, t.full_name as teacher_name,
+                    u.full_name as recorded_by_name,
+                    mf.final_amount as fee_final_amount, mf.paid_amount as fee_paid_amount, mf.remaining_amount as fee_remaining_amount
+             FROM payments p
+             JOIN students s ON s.id = p.student_id
+             JOIN groups g ON g.id = p.group_id
+             JOIN teachers t ON t.id = p.teacher_id
+             LEFT JOIN users u ON u.id = p.recorded_by
+             LEFT JOIN monthly_fees mf ON mf.id = p.monthly_fee_id
+             WHERE p.id = ?`
+          )
+          .get(Number(existingAudit.entity_id));
+        res.status(409).json({
+          error: 'تم تنفيذ هذه الدفعة مسبقاً، تم منع التكرار تلقائياً.',
+          duplicate: true,
+          payment: existingPayment || null,
+        });
+        return;
+      }
+    }
+
+    const student = db
+      .prepare('SELECT id, student_code, full_name, status, custom_monthly_fee FROM students WHERE id = ?')
+      .get(studentId) as
+      | {id: number; student_code: string; full_name: string; status: string; custom_monthly_fee: number | null}
+      | undefined;
     const group = db
       .prepare(
         `SELECT g.id, g.name, g.teacher_id, g.monthly_fee, t.full_name as teacher_name
@@ -2412,17 +2649,26 @@ export function createApiRouter(): Router {
       res.status(404).json({error: 'الطالب أو المجموعة غير موجودة.'});
       return;
     }
+    if (student.status === 'archived' || student.status === 'rejected') {
+      res.status(400).json({error: 'لا يمكن تسجيل دفعة لطالب مؤرشف أو مرفوض.'});
+      return;
+    }
 
     const defaultFee = parsePositiveNumber(getSetting('default_monthly_fee', '300'), 300);
 
     try {
       const receipt = db.transaction(() => {
         // Find or auto-create monthly_fees record for this student + group + month
-        let feeRow = db
-          .prepare('SELECT * FROM monthly_fees WHERE student_id = ? AND group_id = ? AND billing_month = ?')
-          .get(studentId, groupId, billingMonth) as
+        let feeRow = (monthlyFeeIdParam
+          ? db
+              .prepare('SELECT * FROM monthly_fees WHERE id = ? AND student_id = ? AND group_id = ?')
+              .get(monthlyFeeIdParam, studentId, groupId)
+          : db
+              .prepare('SELECT * FROM monthly_fees WHERE student_id = ? AND group_id = ? AND billing_month = ?')
+              .get(studentId, groupId, billingMonth)) as
           | {
               id: number;
+              billing_month: string;
               base_amount: number;
               discount_amount: number;
               final_amount: number;
@@ -2433,11 +2679,18 @@ export function createApiRouter(): Router {
             }
           | undefined;
 
+        if (monthlyFeeIdParam && !feeRow) {
+          throw new Error('FEE_NOT_FOUND');
+        }
+
         if (!feeRow) {
           const sgRow = db
             .prepare('SELECT custom_monthly_fee FROM student_groups WHERE student_id = ? AND group_id = ?')
             .get(studentId, groupId) as {custom_monthly_fee: number | null} | undefined;
-          const baseAmount = sgRow?.custom_monthly_fee ?? student.custom_monthly_fee ?? group.monthly_fee ?? defaultFee;
+          if (!sgRow) {
+            throw new Error('NOT_ENROLLED');
+          }
+          const baseAmount = sgRow.custom_monthly_fee ?? student.custom_monthly_fee ?? group.monthly_fee ?? defaultFee;
           const initCalc = recalculateMonthlyFeeStatus(baseAmount, 0, 0, 0);
           const mfInfo = db
             .prepare(
@@ -2450,10 +2703,12 @@ export function createApiRouter(): Router {
           feeRow = db.prepare('SELECT * FROM monthly_fees WHERE id = ?').get(mfInfo.lastInsertRowid) as typeof feeRow;
         }
 
+        const effectiveBillingMonth = feeRow!.billing_month || billingMonth;
+
         if (feeRow!.is_exempt === 1) {
           throw new Error('EXEMPT_FEE');
         }
-        if (feeRow!.remaining_amount <= 0) {
+        if (feeRow!.status === 'paid' || feeRow!.remaining_amount <= 0) {
           throw new Error('ALREADY_PAID');
         }
         if (amount > feeRow!.remaining_amount) {
@@ -2468,11 +2723,17 @@ export function createApiRouter(): Router {
           feeRow!.is_exempt
         );
 
-        db.prepare(
-          `UPDATE monthly_fees
-           SET paid_amount = ?, remaining_amount = ?, status = ?, updated_at = datetime('now')
-           WHERE id = ?`
-        ).run(newPaid, calc.remaining_amount, calc.status, feeRow!.id);
+        const updInfo = db
+          .prepare(
+            `UPDATE monthly_fees
+             SET paid_amount = ?, remaining_amount = ?, status = ?, updated_at = datetime('now')
+             WHERE id = ? AND is_exempt = 0 AND paid_amount = ? AND remaining_amount >= ?`
+          )
+          .run(newPaid, calc.remaining_amount, calc.status, feeRow!.id, feeRow!.paid_amount, amount);
+
+        if (updInfo.changes !== 1) {
+          throw new Error('CONCURRENT_MODIFICATION');
+        }
 
         const txnNumber = generateNextCode('transaction');
         const payInfo = db
@@ -2488,7 +2749,7 @@ export function createApiRouter(): Router {
             studentId,
             groupId,
             group.teacher_id,
-            billingMonth,
+            effectiveBillingMonth,
             amount,
             paymentMethod,
             paymentDate,
@@ -2496,26 +2757,43 @@ export function createApiRouter(): Router {
             req.authUser!.id
           );
 
+        const paymentId = Number(payInfo.lastInsertRowid);
         writeAuditLog({
           userId: req.authUser!.id,
           action: 'RECORD_PAYMENT',
           entityType: 'payment',
-          entityId: Number(payInfo.lastInsertRowid),
-          details: {txnNumber, studentId, groupId, billingMonth, amount, paymentMethod, remaining: calc.remaining_amount},
+          entityId: paymentId,
+          details: {
+            txnNumber,
+            studentId,
+            groupId,
+            monthlyFeeId: feeRow!.id,
+            billingMonth: effectiveBillingMonth,
+            amount,
+            paymentMethod,
+            remaining: calc.remaining_amount,
+            ...(idempotencyKey ? {idempotency_key: idempotencyKey} : {}),
+          },
           ipAddress: getClientIp(req),
         });
 
         return {
-          id: Number(payInfo.lastInsertRowid),
+          id: paymentId,
           transaction_number: txnNumber,
+          monthly_fee_id: feeRow!.id,
+          student_id: studentId,
+          group_id: groupId,
+          teacher_id: group.teacher_id,
           student_code: student.student_code,
           student_name: student.full_name,
           group_name: group.name,
           teacher_name: group.teacher_name,
-          billing_month: billingMonth,
+          billing_month: effectiveBillingMonth,
           amount,
           payment_method: paymentMethod,
           payment_date: paymentDate,
+          created_at: new Date().toISOString(),
+          is_reversed: 0,
           notes,
           fee_final_amount: calc.final_amount,
           fee_paid_amount: newPaid,
@@ -2528,6 +2806,14 @@ export function createApiRouter(): Router {
       res.status(201).json({payment: receipt, message: `تم تسجيل الدفعة بنجاح برقم عملية ${receipt.transaction_number}.`});
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : '';
+      if (msg === 'FEE_NOT_FOUND') {
+        res.status(404).json({error: 'الفاتورة المحددة غير مطابقة للطالب أو المجموعة.'});
+        return;
+      }
+      if (msg === 'NOT_ENROLLED') {
+        res.status(400).json({error: 'الطالب غير مسجل في هذه المجموعة الدراسية.'});
+        return;
+      }
       if (msg === 'EXEMPT_FEE') {
         res.status(400).json({error: 'هذا الاشتراك معفى من الرسوم ولا يتطلب دفعاً.'});
         return;
@@ -2539,6 +2825,10 @@ export function createApiRouter(): Router {
       if (msg.startsWith('EXCEEDS_REMAINING:')) {
         const rem = msg.split(':')[1];
         res.status(400).json({error: `المبلغ المدخل أكبر من الرصيد المتبقي للشهر (${rem} ج.م).`});
+        return;
+      }
+      if (msg === 'CONCURRENT_MODIFICATION') {
+        res.status(409).json({error: 'تم تعديل رصيد الفاتورة في نفس اللحظة، يرجى التحديث وإعادة المحاولة.'});
         return;
       }
       res.status(500).json({error: 'حدث خطأ أثناء تسجيل الدفعة المالية.'});
@@ -2718,6 +3008,7 @@ export function createApiRouter(): Router {
     const subscriptionSummary = db
       .prepare(
         `SELECT mf.status, COUNT(*) as count,
+                COUNT(DISTINCT mf.student_id) as student_count,
                 COALESCE(SUM(mf.final_amount), 0) as total_billed,
                 COALESCE(SUM(mf.paid_amount), 0) as total_paid,
                 COALESCE(SUM(mf.remaining_amount), 0) as total_remaining
@@ -2726,12 +3017,61 @@ export function createApiRouter(): Router {
          WHERE mf.billing_month = ? ${isTeacher ? 'AND g.teacher_id = ?' : ''}
          GROUP BY mf.status`
       )
-      .all(billingMonth, ...teacherParams);
+      .all(billingMonth, ...teacherParams) as Array<{
+      status: string;
+      count: number;
+      student_count: number;
+      total_billed: number;
+      total_paid: number;
+      total_remaining: number;
+    }>;
+
+    const monthlyTotal = (
+      db
+        .prepare(
+          `SELECT COALESCE(SUM(p.amount), 0) as total FROM payments p
+           WHERE p.is_reversed = 0 AND p.billing_month = ? ${teacherFilterSql}`
+        )
+        .get(billingMonth, ...teacherParams) as {total: number}
+    ).total;
+
+    const totalOutstanding = (
+      db
+        .prepare(
+          `SELECT COALESCE(SUM(mf.remaining_amount), 0) as total
+           FROM monthly_fees mf
+           JOIN groups g ON g.id = mf.group_id
+           WHERE mf.billing_month = ? AND mf.status IN ('unpaid', 'partial') ${isTeacher ? 'AND g.teacher_id = ?' : ''}`
+        )
+        .get(billingMonth, ...teacherParams) as {total: number}
+    ).total;
+
+    const allTimeOutstanding = (
+      db
+        .prepare(
+          `SELECT COALESCE(SUM(mf.remaining_amount), 0) as total
+           FROM monthly_fees mf
+           JOIN groups g ON g.id = mf.group_id
+           WHERE mf.status IN ('unpaid', 'partial') ${isTeacher ? 'AND g.teacher_id = ?' : ''}`
+        )
+        .get(...teacherParams) as {total: number}
+    ).total;
+
+    const studentPaymentCounts = {
+      paid: subscriptionSummary.find((s) => s.status === 'paid')?.student_count || 0,
+      partial: subscriptionSummary.find((s) => s.status === 'partial')?.student_count || 0,
+      unpaid: subscriptionSummary.find((s) => s.status === 'unpaid')?.student_count || 0,
+      exempt: subscriptionSummary.find((s) => s.status === 'exempt')?.student_count || 0,
+    };
 
     res.json({
       billingMonth,
       date,
       todayTotal,
+      monthlyTotal,
+      totalOutstanding,
+      allTimeOutstanding,
+      studentPaymentCounts,
       dailyCollections,
       monthlyCollections,
       teacherRevenue,
@@ -2742,7 +3082,21 @@ export function createApiRouter(): Router {
   });
 
   router.get('/reports/student-statement/:studentId', requireAuth, requireRoles('admin', 'accountant', 'teacher'), (req, res) => {
+    const user = req.authUser!;
     const studentId = Number(req.params.studentId);
+    if (user.role === 'teacher' && user.teacher_id != null) {
+      const ownsStudent = db
+        .prepare(
+          `SELECT 1 FROM student_groups sg
+           JOIN groups g ON g.id = sg.group_id
+           WHERE sg.student_id = ? AND g.teacher_id = ? LIMIT 1`
+        )
+        .get(studentId, user.teacher_id);
+      if (!ownsStudent) {
+        res.status(403).json({error: 'غير مصرح لك بالاطلاع على كشف حساب هذا الطالب.'});
+        return;
+      }
+    }
     const detail = getStudentFullDetails(studentId);
     if (!detail) {
       res.status(404).json({error: 'الطالب غير موجود.'});

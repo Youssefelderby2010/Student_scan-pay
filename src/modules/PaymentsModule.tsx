@@ -1,5 +1,6 @@
 import {FileText, Printer, RotateCcw, Search, X} from 'lucide-react';
-import React, {useEffect, useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
+import {PaymentReceiptModal} from '../components/PaymentReceiptModal';
 import {ApiError, apiRequest} from '../lib/api';
 import {exportReceiptPdf} from '../lib/exportUtils';
 import type {AuthUser, MonthlyFeeRecord, PaymentRecord, StudentRecord} from '../types';
@@ -43,6 +44,8 @@ export const PaymentsModule: React.FC<Props> = ({
   const [paymentDate, setPaymentDate] = useState(getTodayStr());
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const submitLockRef = useRef(false);
+  const idemKeyRef = useRef(`pay_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`);
 
   // Receipt modal & Reversal modal
   const [receiptPayment, setReceiptPayment] = useState<PaymentRecord | null>(null);
@@ -115,6 +118,8 @@ export const PaymentsModule: React.FC<Props> = ({
 
   const handleSubmitPayment = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current || submitting) return;
+    submitLockRef.current = true;
     setSubmitting(true);
     setBanner(null);
     try {
@@ -128,16 +133,23 @@ export const PaymentsModule: React.FC<Props> = ({
           payment_method: paymentMethod,
           payment_date: paymentDate,
           notes,
+          idempotency_key: idemKeyRef.current,
         },
       });
+      idemKeyRef.current = `pay_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
       setBanner({type: 'success', text: res.message});
       setReceiptPayment(res.payment);
       setNotes('');
       loadData();
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.data?.duplicate) {
+        idemKeyRef.current = `pay_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+        if (err.data.payment) setReceiptPayment(err.data.payment as PaymentRecord);
+      }
       setBanner({type: 'error', text: err instanceof ApiError ? err.message : 'تعذر تسجيل الدفعة.'});
     } finally {
       setSubmitting(false);
+      submitLockRef.current = false;
     }
   };
 
@@ -457,97 +469,15 @@ export const PaymentsModule: React.FC<Props> = ({
         )}
       </div>
 
-      {/* Printable Receipt Modal */}
+      {/* Printable, PDF & Shareable Receipt Modal */}
       {receiptPayment && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 print:static print:bg-white print:p-0">
-          <div className="w-full max-w-md rounded-xl border border-slate-700 bg-[#0F172A] shadow-2xl overflow-hidden print:max-w-none print:border print:border-slate-300 print:bg-white print:text-slate-900">
-            <div className="bg-[#1B1740] p-5 text-center border-b border-violet-500/30 print:bg-slate-900 print:text-white">
-              <h3 className="font-display text-lg font-bold text-white">{centerName}</h3>
-              <p className="text-xs text-violet-200 mt-1">إيصال سداد اشتراك شهري</p>
-            </div>
-            <div className="p-6 space-y-3 text-xs">
-              <div className="flex justify-between border-b border-slate-800 pb-2 print:border-slate-200">
-                <span className="text-slate-400 print:text-slate-600">رقم العملية</span>
-                <span className="font-mono-num font-bold text-violet-300 print:text-slate-900">
-                  {receiptPayment.transaction_number}
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400 print:text-slate-600">الطالب</span>
-                <span className="font-bold text-white print:text-slate-900">{receiptPayment.student_name}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400 print:text-slate-600">الرقم التعريفي</span>
-                <span className="font-mono-num text-white print:text-slate-900">{receiptPayment.student_code}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400 print:text-slate-600">المجموعة</span>
-                <span className="text-white print:text-slate-900">{receiptPayment.group_name}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400 print:text-slate-600">المعلم</span>
-                <span className="text-white print:text-slate-900">{receiptPayment.teacher_name}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400 print:text-slate-600">شهر الاشتراك</span>
-                <span className="font-mono-num text-white print:text-slate-900">{receiptPayment.billing_month}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400 print:text-slate-600">تاريخ السداد</span>
-                <span className="font-mono-num text-white print:text-slate-900">{receiptPayment.payment_date}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400 print:text-slate-600">طريقة الدفع</span>
-                <span className="text-white print:text-slate-900">
-                  {PAYMENT_METHOD_LABELS[receiptPayment.payment_method] || receiptPayment.payment_method}
-                </span>
-              </div>
-              <div className="flex justify-between border-t border-slate-800 pt-3 text-sm print:border-slate-200">
-                <span className="font-bold text-slate-200 print:text-slate-800">المبلغ المدفوع</span>
-                <span className="font-mono-num font-bold text-emerald-400 print:text-slate-900">
-                  {formatEGP(receiptPayment.amount, currencyLabel)}
-                </span>
-              </div>
-              {receiptPayment.fee_remaining_amount !== undefined && (
-                <div className="flex justify-between">
-                  <span className="text-slate-400 print:text-slate-600">الرصيد المتبقي للشهر</span>
-                  <span className="font-mono-num font-bold text-rose-400 print:text-slate-900">
-                    {formatEGP(receiptPayment.fee_remaining_amount, currencyLabel)}
-                  </span>
-                </div>
-              )}
-              <p className="pt-3 border-t border-slate-800 text-center text-[11px] text-slate-400 print:border-slate-200 print:text-slate-600">
-                {receiptFooter}
-              </p>
-
-              <div className="no-print pt-3 flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => exportReceiptPdf(receiptPayment, centerName, receiptFooter, currencyLabel)}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-950/30 py-2 text-xs font-semibold text-violet-200 hover:bg-violet-900/50"
-                >
-                  <FileText className="w-3.5 h-3.5" />
-                  <span>تصدير PDF</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => window.print()}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-violet-600 py-2 text-xs font-bold text-white hover:bg-violet-500"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                  <span>طباعة</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setReceiptPayment(null)}
-                  className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300"
-                >
-                  إغلاق
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+        <PaymentReceiptModal
+          payment={receiptPayment}
+          centerName={centerName}
+          currencyLabel={currencyLabel}
+          receiptFooter={receiptFooter}
+          onClose={() => setReceiptPayment(null)}
+        />
       )}
 
       {/* Reversal Modal */}

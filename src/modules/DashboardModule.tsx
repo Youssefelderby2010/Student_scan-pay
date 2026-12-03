@@ -36,6 +36,7 @@ export type NavSection =
   | 'attendance'
   | 'teachers'
   | 'groups'
+  | 'collection'
   | 'subscriptions'
   | 'payments'
   | 'reports'
@@ -358,12 +359,12 @@ export const DashboardModule: React.FC<Props> = ({
     },
     {
       id: 'record-payment',
-      label: 'تسجيل دفعة',
-      hint: 'تحصيل وإيصال فوري',
+      label: user.role === 'teacher' ? 'سجل المدفوعات' : 'تحصيل الاشتراكات',
+      hint: user.role === 'teacher' ? 'عرض المدفوعات' : 'مسح QR وتسجيل دفعة',
       icon: CreditCard,
       accentClass: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25',
       roles: ['admin', 'accountant', 'teacher'],
-      onClick: () => onNavigate('payments'),
+      onClick: () => onNavigate(user.role === 'teacher' ? 'payments' : 'collection'),
     },
     {
       id: 'record-attendance',

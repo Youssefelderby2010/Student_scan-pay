@@ -152,7 +152,7 @@ export async function exportReceiptPdf(
 
   const canvas = document.createElement('canvas');
   canvas.width = 900;
-  canvas.height = 1120;
+  canvas.height = 1260;
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
 
@@ -162,49 +162,57 @@ export async function exportReceiptPdf(
 
   // Header band
   ctx.fillStyle = '#0B1124';
-  ctx.fillRect(0, 0, canvas.width, 190);
+  ctx.fillRect(0, 0, canvas.width, 185);
   ctx.fillStyle = '#7C3AED';
-  ctx.fillRect(0, 182, canvas.width, 8);
+  ctx.fillRect(0, 177, canvas.width, 8);
 
   ctx.fillStyle = '#FFFFFF';
   ctx.font = '700 36px Cairo, sans-serif';
   ctx.textAlign = 'center';
-  ctx.fillText(centerName, 450, 82);
+  ctx.fillText(centerName, 450, 80);
 
   ctx.fillStyle = '#C4B5FD';
   ctx.font = '600 24px Cairo, sans-serif';
-  ctx.fillText('إيصال سداد اشتراك شهري', 450, 138);
+  ctx.fillText('إيصال تحصيل اشتراك شهري', 450, 134);
 
   // Transaction number & date strip
   ctx.fillStyle = '#F8FAFC';
-  ctx.fillRect(50, 225, 800, 85);
+  ctx.fillRect(50, 215, 800, 82);
   ctx.strokeStyle = '#E2E8F0';
   ctx.lineWidth = 2;
-  ctx.strokeRect(50, 225, 800, 85);
+  ctx.strokeRect(50, 215, 800, 82);
 
-  ctx.fillStyle = '#475569';
-  ctx.font = '600 20px Tajawal, sans-serif';
+  ctx.fillStyle = '#334155';
+  ctx.font = '700 20px Tajawal, sans-serif';
   ctx.textAlign = 'right';
-  ctx.fillText(`رقم العملية: ${payment.transaction_number}`, 820, 276);
+  ctx.fillText(`رقم الإيصال: ${payment.transaction_number}`, 820, 264);
   ctx.textAlign = 'left';
-  ctx.fillText(`تاريخ السداد: ${payment.payment_date}`, 80, 276);
+  ctx.fillText(`تاريخ العملية: ${payment.payment_date}`, 80, 264);
 
   // Details rows
   const rows: Array<[string, string]> = [
     ['اسم الطالب', payment.student_name],
-    ['الرقم التعريفي الدائم', payment.student_code],
+    ['كود الطالب', payment.student_code],
     ['المجموعة الدراسية', payment.group_name],
-    ['المعلم', payment.teacher_name],
+    ['المدرس', payment.teacher_name],
     ['شهر الاشتراك', payment.billing_month],
     ['طريقة الدفع', PAYMENT_METHOD_LABELS[payment.payment_method] || payment.payment_method],
-    ['المبلغ المدفوع', formatEGP(payment.amount, currencyLabel)],
+    ['المبلغ المدفوع في العملية', formatEGP(payment.amount, currencyLabel)],
     [
-      'الرصيد المتبقي للشهر',
+      'إجمالي الاشتراك',
+      payment.fee_final_amount !== undefined ? formatEGP(payment.fee_final_amount, currencyLabel) : '—',
+    ],
+    [
+      'إجمالي المدفوع للشهر',
+      payment.fee_paid_amount !== undefined ? formatEGP(payment.fee_paid_amount, currencyLabel) : '—',
+    ],
+    [
+      'المتبقي على الشهر',
       payment.fee_remaining_amount !== undefined
         ? formatEGP(payment.fee_remaining_amount, currencyLabel)
         : '—',
     ],
-    ['المحصل / الموظف', payment.recorded_by_name || 'الإدارة'],
+    ['المحصّل / الموظف', payment.recorded_by_name || 'الإدارة'],
   ];
 
   if (payment.notes) {
@@ -214,39 +222,42 @@ export async function exportReceiptPdf(
     rows.push(['حالة العملية', `معكوسة (${payment.reversal_number || ''})`]);
   }
 
-  let y = 370;
+  let y = 355;
   rows.forEach(([label, value], i) => {
     if (i % 2 === 0) {
       ctx.fillStyle = '#F8FAFC';
-      ctx.fillRect(50, y - 34, 800, 54);
+      ctx.fillRect(50, y - 34, 800, 52);
     }
     ctx.fillStyle = '#64748B';
-    ctx.font = '600 21px Cairo, sans-serif';
+    ctx.font = '600 20px Cairo, sans-serif';
     ctx.textAlign = 'right';
     ctx.fillText(label, 825, y);
 
-    ctx.fillStyle = label === 'المبلغ المدفوع' ? '#5B21B6' : '#0F172A';
-    ctx.font = label === 'المبلغ المدفوع' ? '700 24px Cairo, sans-serif' : '500 22px Tajawal, sans-serif';
+    const isHighlighted = label === 'المبلغ المدفوع في العملية';
+    const isRemaining = label === 'المتبقي على الشهر';
+    ctx.fillStyle = isHighlighted ? '#5B21B6' : isRemaining ? '#BE123C' : '#0F172A';
+    ctx.font = isHighlighted ? '700 24px Cairo, sans-serif' : '600 21px Tajawal, sans-serif';
     ctx.textAlign = 'left';
     ctx.fillText(String(value), 75, y);
-    y += 56;
+    y += 54;
   });
 
   // Footer
+  const footerY = Math.max(1150, y + 36);
   ctx.strokeStyle = '#CBD5E1';
   ctx.beginPath();
-  ctx.moveTo(50, 1020);
-  ctx.lineTo(850, 1020);
+  ctx.moveTo(50, footerY);
+  ctx.lineTo(850, footerY);
   ctx.stroke();
 
   ctx.fillStyle = '#64748B';
   ctx.font = '500 19px Tajawal, sans-serif';
   ctx.textAlign = 'center';
-  ctx.fillText(receiptFooter, 450, 1068);
+  ctx.fillText(receiptFooter, 450, footerY + 46);
 
   const pdf = new jsPDF({orientation: 'portrait', unit: 'mm', format: 'a5'});
   const imgData = canvas.toDataURL('image/png');
-  pdf.addImage(imgData, 'PNG', 0, 0, 148, 184);
+  pdf.addImage(imgData, 'PNG', 0, 0, 148, 207);
   pdf.save(`receipt_${payment.transaction_number}.pdf`);
 }
 

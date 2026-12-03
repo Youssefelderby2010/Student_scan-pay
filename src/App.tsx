@@ -10,6 +10,7 @@ import {
   Menu,
   QrCode,
   Receipt,
+  ScanLine,
   Settings,
   UserPlus,
   Users,
@@ -27,6 +28,7 @@ import {RegistrationsModule} from './modules/RegistrationsModule';
 import {ReportsModule} from './modules/ReportsModule';
 import {SettingsModule} from './modules/SettingsModule';
 import {StudentsModule} from './modules/StudentsModule';
+import {SubscriptionCollectionModule} from './modules/SubscriptionCollectionModule';
 import {SubscriptionsModule} from './modules/SubscriptionsModule';
 import {TeachersModule} from './modules/TeachersModule';
 import {LoginPage} from './pages/LoginPage';
@@ -51,6 +53,7 @@ const NAV_ITEMS: NavItem[] = [
   {id: 'attendance', label: 'الحضور والغياب', group: 'academic', icon: CalendarCheck, roles: ['admin', 'teacher', 'attendance_operator']},
   {id: 'teachers', label: 'المعلمون', group: 'academic', icon: GraduationCap, roles: ['admin', 'accountant']},
   {id: 'groups', label: 'المجموعات', group: 'academic', icon: BookOpen, roles: ['admin', 'teacher', 'accountant']},
+  {id: 'collection', label: 'تحصيل الاشتراكات', group: 'finance', icon: ScanLine, roles: ['admin', 'accountant']},
   {id: 'subscriptions', label: 'الاشتراكات الشهرية', group: 'finance', icon: Receipt, roles: ['admin', 'accountant', 'teacher']},
   {id: 'payments', label: 'المدفوعات', group: 'finance', icon: CreditCard, roles: ['admin', 'accountant', 'teacher']},
   {id: 'reports', label: 'التقارير المالية', group: 'finance', icon: BarChart3, roles: ['admin', 'accountant', 'teacher']},
@@ -527,6 +530,14 @@ export default function App() {
             <TeachersModule user={user} currencyLabel={currencyLabel} />
           )}
           {activeSection === 'groups' && <GroupsModule user={user} currencyLabel={currencyLabel} />}
+          {activeSection === 'collection' && (user.role === 'admin' || user.role === 'accountant') && (
+            <SubscriptionCollectionModule
+              user={user}
+              centerName={centerName}
+              currencyLabel={currencyLabel}
+              receiptFooter={receiptFooter}
+            />
+          )}
           {activeSection === 'subscriptions' && (
             <SubscriptionsModule
               user={user}
@@ -548,7 +559,11 @@ export default function App() {
             />
           )}
           {activeSection === 'reports' && (
-            <ReportsModule centerName={centerName} currencyLabel={currencyLabel} />
+            <ReportsModule
+              centerName={centerName}
+              currencyLabel={currencyLabel}
+              receiptFooter={receiptFooter}
+            />
           )}
           {activeSection === 'settings' && user.role === 'admin' && (
             <SettingsModule onSettingsUpdated={loadSettingsSummary} />

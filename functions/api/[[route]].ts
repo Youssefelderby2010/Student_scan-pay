@@ -1831,6 +1831,180 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     // =======================================================================
     // 9. MONTHLY SUBSCRIPTIONS
     // =======================================================================
+    if (path === '/subscriptions/lookup' && method === 'GET') {
+      if (!hasRole(user, ['admin', 'accountant'])) return json({error: 'غير مصرح.'}, 403);
+      const qrToken = cleanText(url.searchParams.get('qr_token'), 120);
+      const studentCode = cleanText(url.searchParams.get('student_code'), 60).toUpperCase();
+      const studentIdParam = url.searchParams.get('student_id') ? Number(url.searchParams.get('student_id')) : null;
+      const ensureCurrentMonth =
+        url.searchParams.get('ensure_current_month') === '1' ||
+        url.searchParams.get('ensure_current_month') === 'true';
+
+      if (!qrToken && !studentCode && !studentIdParam) {
+        return json({error: 'يرجى مسح رمز الـ QR أو إدخال كود الطالب.'}, 400);
+      }
+
+      type LookupStudent = {
+        id: number;
+        student_code: string;
+        full_name: string;
+        phone: string;
+        parent_phone: string;
+        stage: string;
+        grade: string;
+        school_name: string;
+        address: string;
+        photo_data: string;
+        status: string;
+        custom_monthly_fee: number | null;
+        notes: string;
+        created_at: string;
+        approved_at: string | null;
+      };
+
+      let studentRow: LookupStudent | null = null;
+      if (studentIdParam && Number.isFinite(studentIdParam)) {
+        studentRow = await db
+          .prepare(
+            `SELECT id, student_code, full_name, phone, parent_phone, stage, grade, school_name, address,
+                    photo_data, status, custom_monthly_fee, notes, created_at, approved_at
+             FROM students WHERE id = ?`
+          )
+          .bind(studentIdParam)
+          .first<LookupStudent>();
+      } else if (qrToken) {
+        studentRow = await db
+          .prepare(
+            `SELECT id, student_code, full_name, phone, parent_phone, stage, grade, school_name, address,
+                    photo_data, status, custom_monthly_fee, notes, created_at, approved_at
+             FROM students WHERE qr_token = ? OR UPPER(student_code) = ?`
+          )
+          .bind(qrToken, qrToken.toUpperCase())
+          .first<LookupStudent>();
+      } else if (studentCode) {
+        studentRow = await db
+          .prepare(
+            `SELECT id, student_code, full_name, phone, parent_phone, stage, grade, school_name, address,
+                    photo_data, status, custom_monthly_fee, notes, created_at, approved_at
+             FROM students WHERE UPPER(student_code) = ?`
+          )
+          .bind(studentCode)
+          .first<LookupStudent>();
+      }
+
+      if (!studentRow) {
+        return json({error: 'لم يتم العثور على طالب مطابق لرمز الـ QR أو الكود المدخل.'}, 404);
+      }
+      if (studentRow.status === 'archived' || studentRow.status === 'rejected') {
+        return json({error: 'حساب هذا الطالب غير نشط (مؤرشف أو مرفوض) ولا يمكن تحصيل اشتراكات له.'}, 400);
+      }
+
+      const currentMonth = getCurrentBillingMonth();
+      const groupsRes = await db
+        .prepare(
+          `SELECT sg.id as enrollment_id, sg.group_id, sg.custom_monthly_fee, sg.enrolled_at,
+                  g.name as group_name, g.days_of_week, g.start_time, g.end_time, g.monthly_fee, g.status as group_status,
+                  t.id as teacher_id, t.full_name as teacher_name, t.subject
+           FROM student_groups sg
+           JOIN groups g ON g.id = sg.group_id
+           JOIN teachers t ON t.id = g.teacher_id
+           WHERE sg.student_id = ? AND sg.status = 'active' AND g.status != 'archived'
+           ORDER BY g.name ASC`
+        )
+        .bind(studentRow.id)
+        .all<{
+          enrollment_id: number;
+          group_id: number;
+          custom_monthly_fee: number | null;
+          enrolled_at: string;
+          group_name: string;
+          days_of_week: string;
+          start_time: string;
+          end_time: string;
+          monthly_fee: number;
+          group_status: string;
+          teacher_id: number;
+          teacher_name: string;
+          subject: string;
+        }>();
+
+      if (ensureCurrentMonth && studentRow.status === 'approved' && groupsRes.results.length > 0) {
+        const defaultFee = parsePositiveNumber(await getSetting(db, 'default_monthly_fee', '300'), 300);
+        const stmts: D1PreparedStatement[] = [];
+        for (const g of groupsRes.results) {
+          if (g.group_status !== 'active') continue;
+          const baseAmount = g.custom_monthly_fee ?? studentRow.custom_monthly_fee ?? g.monthly_fee ?? defaultFee;
+          const calc = recalculateMonthlyFeeStatus(baseAmount, 0, 0, 0);
+          stmts.push(
+            db
+              .prepare(
+                `INSERT OR IGNORE INTO monthly_fees (
+                  student_id, group_id, billing_month, base_amount, discount_amount,
+                  final_amount, paid_amount, remaining_amount, is_exempt, status
+                ) VALUES (?, ?, ?, ?, 0, ?, 0, ?, 0, ?)`
+              )
+              .bind(studentRow.id, g.group_id, currentMonth, baseAmount, calc.final_amount, calc.remaining_amount, calc.status)
+          );
+        }
+        if (stmts.length > 0) await db.batch(stmts);
+      }
+
+      const [subsRes, paysRes, totals] = await Promise.all([
+        db
+          .prepare(
+            `SELECT mf.*, s.student_code, s.full_name as student_name, s.phone as student_phone,
+                    g.name as group_name, g.teacher_id, t.full_name as teacher_name
+             FROM monthly_fees mf
+             JOIN students s ON s.id = mf.student_id
+             JOIN groups g ON g.id = mf.group_id
+             JOIN teachers t ON t.id = g.teacher_id
+             WHERE mf.student_id = ?
+             ORDER BY
+               CASE WHEN mf.status IN ('unpaid', 'partial') THEN 0 ELSE 1 END ASC,
+               mf.billing_month DESC,
+               g.name ASC`
+          )
+          .bind(studentRow.id)
+          .all(),
+        db
+          .prepare(
+            `SELECT p.*, s.student_code, s.full_name as student_name,
+                    g.name as group_name, t.full_name as teacher_name, u.full_name as recorded_by_name,
+                    pr.reversal_number, pr.reason as reversal_reason, pr.created_at as reversed_at,
+                    mf.final_amount as fee_final_amount, mf.paid_amount as fee_paid_amount, mf.remaining_amount as fee_remaining_amount
+             FROM payments p
+             JOIN students s ON s.id = p.student_id
+             JOIN groups g ON g.id = p.group_id
+             JOIN teachers t ON t.id = p.teacher_id
+             LEFT JOIN users u ON u.id = p.recorded_by
+             LEFT JOIN payment_reversals pr ON pr.payment_id = p.id
+             LEFT JOIN monthly_fees mf ON mf.id = p.monthly_fee_id
+             WHERE p.student_id = ?
+             ORDER BY p.created_at DESC LIMIT 30`
+          )
+          .bind(studentRow.id)
+          .all(),
+        db
+          .prepare(
+            `SELECT
+              COALESCE((SELECT SUM(final_amount) FROM monthly_fees WHERE student_id = ? AND is_exempt = 0), 0) as total_billed,
+              COALESCE((SELECT SUM(amount) FROM payments WHERE student_id = ? AND is_reversed = 0), 0) as total_paid,
+              COALESCE((SELECT SUM(remaining_amount) FROM monthly_fees WHERE student_id = ? AND status IN ('unpaid', 'partial')), 0) as outstanding_balance`
+          )
+          .bind(studentRow.id, studentRow.id, studentRow.id)
+          .first<{total_billed: number; total_paid: number; outstanding_balance: number}>(),
+      ]);
+
+      return json({
+        student: studentRow,
+        groups: groupsRes.results,
+        subscriptions: subsRes.results,
+        payments: paysRes.results,
+        totals: totals || {total_billed: 0, total_paid: 0, outstanding_balance: 0},
+        currentMonth,
+      });
+    }
+
     if (path === '/subscriptions' && method === 'GET') {
       if (!hasRole(user, ['admin', 'accountant', 'teacher'])) return json({error: 'غير مصرح.'}, 403);
       const qMonth = url.searchParams.get('billing_month');
@@ -1985,6 +2159,9 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const date = isValidIsoDate(qDate) ? qDate : '';
       const groupId = url.searchParams.get('group_id') ? Number(url.searchParams.get('group_id')) : null;
       const teacherId = url.searchParams.get('teacher_id') ? Number(url.searchParams.get('teacher_id')) : null;
+      const qMethod = url.searchParams.get('payment_method') || '';
+      const paymentMethod = ['cash', 'bank_transfer', 'other'].includes(qMethod) ? qMethod : '';
+      const statusFilter = url.searchParams.get('status') || 'all';
       const search = cleanText(url.searchParams.get('search'), 100);
       const conditions: string[] = [];
       const params: unknown[] = [];
@@ -2004,6 +2181,15 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (teacherId) {
         conditions.push('p.teacher_id = ?');
         params.push(teacherId);
+      }
+      if (paymentMethod) {
+        conditions.push('p.payment_method = ?');
+        params.push(paymentMethod);
+      }
+      if (statusFilter === 'confirmed') {
+        conditions.push('p.is_reversed = 0');
+      } else if (statusFilter === 'reversed') {
+        conditions.push('p.is_reversed = 1');
       }
       if (search) {
         conditions.push('(s.full_name LIKE ? OR s.student_code LIKE ? OR p.transaction_number LIKE ?)');
@@ -2040,35 +2226,111 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const body = await readJsonBody(request);
       const studentId = Number(body.student_id);
       const groupId = Number(body.group_id);
+      const monthlyFeeIdParam = body.monthly_fee_id ? Number(body.monthly_fee_id) : null;
       const billingMonth = isValidBillingMonth(body.billing_month) ? body.billing_month : getCurrentBillingMonth();
-      const amount = parsePositiveNumber(body.amount, 0);
+      const rawAmount = Number(body.amount);
+      const amount = Number.isFinite(rawAmount) ? Math.round(rawAmount * 100) / 100 : 0;
       const paymentMethod = ['cash', 'bank_transfer', 'other'].includes(String(body.payment_method))
         ? String(body.payment_method)
         : 'cash';
       const paymentDate = isValidIsoDate(body.payment_date) ? body.payment_date : getTodayIsoDate();
       const notes = cleanText(body.notes, 300);
+      const rawIdemKey = cleanText(
+        typeof body.idempotency_key === 'string' ? body.idempotency_key : request.headers.get('Idempotency-Key') || '',
+        80
+      );
+      const idempotencyKey = /^[a-zA-Z0-9_-]{8,80}$/.test(rawIdemKey) ? rawIdemKey : '';
 
       if (!studentId || !groupId) return json({error: 'يرجى اختيار الطالب والمجموعة.'}, 400);
       if (amount <= 0) return json({error: 'يجب أن يكون المبلغ المدفوع أكبر من صفر.'}, 400);
 
+      // Idempotency guard: prevent duplicate execution on double-click or network retry
+      if (idempotencyKey) {
+        const existingAudit = await db
+          .prepare(
+            `SELECT entity_id FROM audit_logs
+             WHERE action = 'RECORD_PAYMENT' AND details_json LIKE ?
+             ORDER BY id DESC LIMIT 1`
+          )
+          .bind(`%"idempotency_key":"${idempotencyKey}"%`)
+          .first<{entity_id: string}>();
+        if (existingAudit?.entity_id) {
+          const existingPayment = await db
+            .prepare(
+              `SELECT p.*, s.student_code, s.full_name as student_name,
+                      g.name as group_name, t.full_name as teacher_name, u.full_name as recorded_by_name,
+                      mf.final_amount as fee_final_amount, mf.paid_amount as fee_paid_amount, mf.remaining_amount as fee_remaining_amount
+               FROM payments p
+               JOIN students s ON s.id = p.student_id
+               JOIN groups g ON g.id = p.group_id
+               JOIN teachers t ON t.id = p.teacher_id
+               LEFT JOIN users u ON u.id = p.recorded_by
+               LEFT JOIN monthly_fees mf ON mf.id = p.monthly_fee_id
+               WHERE p.id = ?`
+            )
+            .bind(Number(existingAudit.entity_id))
+            .first();
+          return json(
+            {
+              error: 'تم تنفيذ هذه الدفعة مسبقاً، تم منع التكرار تلقائياً.',
+              duplicate: true,
+              payment: existingPayment || null,
+            },
+            409
+          );
+        }
+      }
+
       const [student, group] = await Promise.all([
-        db.prepare('SELECT id, student_code, full_name, custom_monthly_fee FROM students WHERE id = ?').bind(studentId).first<{id: number; student_code: string; full_name: string; custom_monthly_fee: number | null}>(),
-        db.prepare(`SELECT g.id, g.name, g.teacher_id, g.monthly_fee, t.full_name as teacher_name FROM groups g JOIN teachers t ON t.id = g.teacher_id WHERE g.id = ?`).bind(groupId).first<{id: number; name: string; teacher_id: number; monthly_fee: number; teacher_name: string}>(),
+        db
+          .prepare('SELECT id, student_code, full_name, status, custom_monthly_fee FROM students WHERE id = ?')
+          .bind(studentId)
+          .first<{id: number; student_code: string; full_name: string; status: string; custom_monthly_fee: number | null}>(),
+        db
+          .prepare(`SELECT g.id, g.name, g.teacher_id, g.monthly_fee, t.full_name as teacher_name FROM groups g JOIN teachers t ON t.id = g.teacher_id WHERE g.id = ?`)
+          .bind(groupId)
+          .first<{id: number; name: string; teacher_id: number; monthly_fee: number; teacher_name: string}>(),
       ]);
       if (!student || !group) return json({error: 'الطالب أو المجموعة غير موجودة.'}, 404);
+      if (student.status === 'archived' || student.status === 'rejected') {
+        return json({error: 'لا يمكن تسجيل دفعة لطالب مؤرشف أو مرفوض.'}, 400);
+      }
 
       const defaultFee = parsePositiveNumber(await getSetting(db, 'default_monthly_fee', '300'), 300);
-      let feeRow = await db
-        .prepare('SELECT * FROM monthly_fees WHERE student_id = ? AND group_id = ? AND billing_month = ?')
-        .bind(studentId, groupId, billingMonth)
-        .first<{id: number; base_amount: number; discount_amount: number; final_amount: number; paid_amount: number; remaining_amount: number; is_exempt: number; status: string}>();
+      type FeeRow = {
+        id: number;
+        billing_month: string;
+        base_amount: number;
+        discount_amount: number;
+        final_amount: number;
+        paid_amount: number;
+        remaining_amount: number;
+        is_exempt: number;
+        status: string;
+      };
+      let feeRow = monthlyFeeIdParam
+        ? await db
+            .prepare('SELECT * FROM monthly_fees WHERE id = ? AND student_id = ? AND group_id = ?')
+            .bind(monthlyFeeIdParam, studentId, groupId)
+            .first<FeeRow>()
+        : await db
+            .prepare('SELECT * FROM monthly_fees WHERE student_id = ? AND group_id = ? AND billing_month = ?')
+            .bind(studentId, groupId, billingMonth)
+            .first<FeeRow>();
+
+      if (monthlyFeeIdParam && !feeRow) {
+        return json({error: 'الفاتورة المحددة غير مطابقة للطالب أو المجموعة.'}, 404);
+      }
 
       if (!feeRow) {
         const sgRow = await db
           .prepare('SELECT custom_monthly_fee FROM student_groups WHERE student_id = ? AND group_id = ?')
           .bind(studentId, groupId)
           .first<{custom_monthly_fee: number | null}>();
-        const baseAmount = sgRow?.custom_monthly_fee ?? student.custom_monthly_fee ?? group.monthly_fee ?? defaultFee;
+        if (!sgRow) {
+          return json({error: 'الطالب غير مسجل في هذه المجموعة الدراسية.'}, 400);
+        }
+        const baseAmount = sgRow.custom_monthly_fee ?? student.custom_monthly_fee ?? group.monthly_fee ?? defaultFee;
         const initCalc = recalculateMonthlyFeeStatus(baseAmount, 0, 0, 0);
         const mfIns = await db
           .prepare(
@@ -2077,12 +2339,15 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           )
           .bind(studentId, groupId, billingMonth, baseAmount, initCalc.final_amount, initCalc.remaining_amount, initCalc.status)
           .run();
-        feeRow = await db.prepare('SELECT * FROM monthly_fees WHERE id = ?').bind(mfIns.meta.last_row_id).first();
+        feeRow = await db.prepare('SELECT * FROM monthly_fees WHERE id = ?').bind(mfIns.meta.last_row_id).first<FeeRow>();
       }
 
       if (!feeRow) return json({error: 'تعذر تجهيز سجل الاشتراك.'}, 500);
+      const effectiveBillingMonth = feeRow.billing_month || billingMonth;
       if (feeRow.is_exempt === 1) return json({error: 'هذا الاشتراك معفى من الرسوم ولا يتطلب دفعاً.'}, 400);
-      if (feeRow.remaining_amount <= 0) return json({error: 'تم سداد اشتراك هذا الشهر بالكامل مسبقاً.'}, 400);
+      if (feeRow.status === 'paid' || feeRow.remaining_amount <= 0) {
+        return json({error: 'تم سداد اشتراك هذا الشهر بالكامل مسبقاً.'}, 400);
+      }
       if (amount > feeRow.remaining_amount) {
         return json({error: `المبلغ المدخل أكبر من الرصيد المتبقي للشهر (${feeRow.remaining_amount} ج.م).`}, 400);
       }
@@ -2091,26 +2356,59 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const calc = recalculateMonthlyFeeStatus(feeRow.base_amount, feeRow.discount_amount, newPaid, feeRow.is_exempt);
       const txnNumber = await nextD1Code(db, 'transaction');
 
-      await db.batch([
-        db
-          .prepare(`UPDATE monthly_fees SET paid_amount = ?, remaining_amount = ?, status = ?, updated_at = datetime('now') WHERE id = ?`)
-          .bind(newPaid, calc.remaining_amount, calc.status, feeRow.id),
-        db
-          .prepare(
-            `INSERT INTO payments (transaction_number, monthly_fee_id, student_id, group_id, teacher_id, billing_month, amount, payment_method, payment_date, notes, recorded_by)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          )
-          .bind(txnNumber, feeRow.id, studentId, groupId, group.teacher_id, billingMonth, amount, paymentMethod, paymentDate, notes, user.id),
-      ]);
+      // Atomic D1 batch with optimistic concurrency guard:
+      // If monthly_fees changed concurrently, the student_id subquery yields NULL and rolls back the entire batch.
+      try {
+        await db.batch([
+          db
+            .prepare(
+              `INSERT INTO payments (transaction_number, monthly_fee_id, student_id, group_id, teacher_id, billing_month, amount, payment_method, payment_date, notes, recorded_by)
+               VALUES (?, ?, (SELECT student_id FROM monthly_fees WHERE id = ? AND is_exempt = 0 AND paid_amount = ? AND remaining_amount >= ?), ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .bind(
+              txnNumber,
+              feeRow.id,
+              feeRow.id,
+              feeRow.paid_amount,
+              amount,
+              groupId,
+              group.teacher_id,
+              effectiveBillingMonth,
+              amount,
+              paymentMethod,
+              paymentDate,
+              notes,
+              user.id
+            ),
+          db
+            .prepare(`UPDATE monthly_fees SET paid_amount = ?, remaining_amount = ?, status = ?, updated_at = datetime('now') WHERE id = ? AND paid_amount = ?`)
+            .bind(newPaid, calc.remaining_amount, calc.status, feeRow.id, feeRow.paid_amount),
+        ]);
+      } catch {
+        return json({error: 'تم تعديل رصيد الفاتورة في نفس اللحظة، يرجى التحديث وإعادة المحاولة.'}, 409);
+      }
 
-      const insertedPayment = await db.prepare('SELECT id FROM payments WHERE transaction_number = ?').bind(txnNumber).first<{id: number}>();
+      const insertedPayment = await db
+        .prepare('SELECT id, created_at FROM payments WHERE transaction_number = ?')
+        .bind(txnNumber)
+        .first<{id: number; created_at: string}>();
       const paymentId = insertedPayment?.id || 0;
       await writeAuditLog(db, {
         userId: user.id,
         action: 'RECORD_PAYMENT',
         entityType: 'payment',
         entityId: paymentId,
-        details: {txnNumber, studentId, groupId, billingMonth, amount, paymentMethod, remaining: calc.remaining_amount},
+        details: {
+          txnNumber,
+          studentId,
+          groupId,
+          monthlyFeeId: feeRow.id,
+          billingMonth: effectiveBillingMonth,
+          amount,
+          paymentMethod,
+          remaining: calc.remaining_amount,
+          ...(idempotencyKey ? {idempotency_key: idempotencyKey} : {}),
+        },
         ipAddress: ip,
       });
 
@@ -2119,14 +2417,20 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           payment: {
             id: paymentId,
             transaction_number: txnNumber,
+            monthly_fee_id: feeRow.id,
+            student_id: studentId,
+            group_id: groupId,
+            teacher_id: group.teacher_id,
             student_code: student.student_code,
             student_name: student.full_name,
             group_name: group.name,
             teacher_name: group.teacher_name,
-            billing_month: billingMonth,
+            billing_month: effectiveBillingMonth,
             amount,
             payment_method: paymentMethod,
             payment_date: paymentDate,
+            created_at: insertedPayment?.created_at || new Date().toISOString(),
+            is_reversed: 0,
             notes,
             fee_final_amount: calc.final_amount,
             fee_paid_amount: newPaid,
@@ -2209,32 +2513,59 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const teacherFilterSql = isTeacher ? 'AND p.teacher_id = ?' : '';
       const teacherParams = isTeacher ? [user.teacher_id] : [];
 
-      const [daily, todayRow, monthly, tRev, gRev, outBal, subSum] = await Promise.all([
+      const [daily, todayRow, monthlyTotalRow, totalOutRow, allTimeOutRow, monthly, tRev, gRev, outBal, subSum] = await Promise.all([
         db.prepare(`SELECT p.payment_date, COUNT(*) as tx_count, COALESCE(SUM(p.amount), 0) as total_amount FROM payments p WHERE p.is_reversed = 0 AND substr(p.payment_date, 1, 7) = ? ${teacherFilterSql} GROUP BY p.payment_date ORDER BY p.payment_date DESC`).bind(billingMonth, ...teacherParams).all(),
         db.prepare(`SELECT COALESCE(SUM(p.amount), 0) as total FROM payments p WHERE p.is_reversed = 0 AND p.payment_date = ? ${teacherFilterSql}`).bind(date, ...teacherParams).first<{total: number}>(),
+        db.prepare(`SELECT COALESCE(SUM(p.amount), 0) as total FROM payments p WHERE p.is_reversed = 0 AND p.billing_month = ? ${teacherFilterSql}`).bind(billingMonth, ...teacherParams).first<{total: number}>(),
+        db.prepare(`SELECT COALESCE(SUM(mf.remaining_amount), 0) as total FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id WHERE mf.billing_month = ? AND mf.status IN ('unpaid', 'partial') ${isTeacher ? 'AND g.teacher_id = ?' : ''}`).bind(billingMonth, ...teacherParams).first<{total: number}>(),
+        db.prepare(`SELECT COALESCE(SUM(mf.remaining_amount), 0) as total FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id WHERE mf.status IN ('unpaid', 'partial') ${isTeacher ? 'AND g.teacher_id = ?' : ''}`).bind(...teacherParams).first<{total: number}>(),
         db.prepare(`SELECT p.billing_month, COUNT(*) as tx_count, COALESCE(SUM(p.amount), 0) as total_amount FROM payments p WHERE p.is_reversed = 0 ${teacherFilterSql} GROUP BY p.billing_month ORDER BY p.billing_month DESC LIMIT 12`).bind(...teacherParams).all(),
         db.prepare(`SELECT t.id, t.teacher_code, t.full_name as teacher_name, t.subject, COUNT(p.id) as tx_count, COALESCE(SUM(p.amount), 0) as collected_amount, (SELECT COALESCE(SUM(mf.remaining_amount), 0) FROM monthly_fees mf JOIN groups g2 ON g2.id = mf.group_id WHERE g2.teacher_id = t.id AND mf.billing_month = ? AND mf.status IN ('unpaid', 'partial')) as outstanding_amount FROM teachers t LEFT JOIN payments p ON p.teacher_id = t.id AND p.billing_month = ? AND p.is_reversed = 0 WHERE t.status = 'active' ${isTeacher ? 'AND t.id = ?' : ''} GROUP BY t.id ORDER BY collected_amount DESC`).bind(billingMonth, billingMonth, ...teacherParams).all(),
         db.prepare(`SELECT g.id, g.name as group_name, t.full_name as teacher_name, g.monthly_fee, (SELECT COUNT(*) FROM student_groups sg WHERE sg.group_id = g.id AND sg.status = 'active') as student_count, COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.group_id = g.id AND p.billing_month = ? AND p.is_reversed = 0), 0) as collected_amount, COALESCE((SELECT SUM(mf.final_amount) FROM monthly_fees mf WHERE mf.group_id = g.id AND mf.billing_month = ?), 0) as billed_amount, COALESCE((SELECT SUM(mf.remaining_amount) FROM monthly_fees mf WHERE mf.group_id = g.id AND mf.billing_month = ? AND mf.status IN ('unpaid', 'partial')), 0) as outstanding_amount FROM groups g JOIN teachers t ON t.id = g.teacher_id WHERE g.status != 'archived' ${isTeacher ? 'AND g.teacher_id = ?' : ''} ORDER BY collected_amount DESC`).bind(billingMonth, billingMonth, billingMonth, ...teacherParams).all(),
         db.prepare(`SELECT mf.id, mf.billing_month, mf.final_amount, mf.paid_amount, mf.remaining_amount, mf.status, s.id as student_id, s.student_code, s.full_name as student_name, s.phone, s.parent_phone, g.name as group_name, t.full_name as teacher_name FROM monthly_fees mf JOIN students s ON s.id = mf.student_id JOIN groups g ON g.id = mf.group_id JOIN teachers t ON t.id = g.teacher_id WHERE mf.remaining_amount > 0 AND mf.status IN ('unpaid', 'partial') ${isTeacher ? 'AND g.teacher_id = ?' : ''} ORDER BY mf.remaining_amount DESC, mf.billing_month DESC`).bind(...teacherParams).all(),
-        db.prepare(`SELECT mf.status, COUNT(*) as count, COALESCE(SUM(mf.final_amount), 0) as total_billed, COALESCE(SUM(mf.paid_amount), 0) as total_paid, COALESCE(SUM(mf.remaining_amount), 0) as total_remaining FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id WHERE mf.billing_month = ? ${isTeacher ? 'AND g.teacher_id = ?' : ''} GROUP BY mf.status`).bind(billingMonth, ...teacherParams).all(),
+        db.prepare(`SELECT mf.status, COUNT(*) as count, COUNT(DISTINCT mf.student_id) as student_count, COALESCE(SUM(mf.final_amount), 0) as total_billed, COALESCE(SUM(mf.paid_amount), 0) as total_paid, COALESCE(SUM(mf.remaining_amount), 0) as total_remaining FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id WHERE mf.billing_month = ? ${isTeacher ? 'AND g.teacher_id = ?' : ''} GROUP BY mf.status`).bind(billingMonth, ...teacherParams).all<{status: string; count: number; student_count: number; total_billed: number; total_paid: number; total_remaining: number}>(),
       ]);
+
+      const subRows = subSum.results;
+      const studentPaymentCounts = {
+        paid: subRows.find((s) => s.status === 'paid')?.student_count || 0,
+        partial: subRows.find((s) => s.status === 'partial')?.student_count || 0,
+        unpaid: subRows.find((s) => s.status === 'unpaid')?.student_count || 0,
+        exempt: subRows.find((s) => s.status === 'exempt')?.student_count || 0,
+      };
 
       return json({
         billingMonth,
         date,
         todayTotal: todayRow?.total || 0,
+        monthlyTotal: monthlyTotalRow?.total || 0,
+        totalOutstanding: totalOutRow?.total || 0,
+        allTimeOutstanding: allTimeOutRow?.total || 0,
+        studentPaymentCounts,
         dailyCollections: daily.results,
         monthlyCollections: monthly.results,
         teacherRevenue: tRev.results,
         groupRevenue: gRev.results,
         outstandingBalances: outBal.results,
-        subscriptionSummary: subSum.results,
+        subscriptionSummary: subRows,
       });
     }
 
     if ((m = path.match(/^\/reports\/student-statement\/(\d+)$/)) && method === 'GET') {
       if (!hasRole(user, ['admin', 'accountant', 'teacher'])) return json({error: 'غير مصرح.'}, 403);
-      const detail = await getStudentFullDetails(db, Number(m[1]));
+      const studentId = Number(m[1]);
+      if (user.role === 'teacher' && user.teacher_id != null) {
+        const ownsStudent = await db
+          .prepare(
+            `SELECT 1 as ok FROM student_groups sg
+             JOIN groups g ON g.id = sg.group_id
+             WHERE sg.student_id = ? AND g.teacher_id = ? LIMIT 1`
+          )
+          .bind(studentId, user.teacher_id)
+          .first();
+        if (!ownsStudent) return json({error: 'غير مصرح لك بالاطلاع على كشف حساب هذا الطالب.'}, 403);
+      }
+      const detail = await getStudentFullDetails(db, studentId);
       if (!detail) return json({error: 'الطالب غير موجود.'}, 404);
       return json(detail);
     }
