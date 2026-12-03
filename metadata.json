@@ -1,0 +1,6 @@
+{
+  "name": "Student Scan & Pay",
+  "description": "نظام إدارة الطلاب والحضور بالـ QR والاشتراكات الشهرية والمدفوعات والتقارير المالية باللغة العربية.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

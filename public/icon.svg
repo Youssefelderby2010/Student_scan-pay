@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1124" />
+      <stop offset="100%" stop-color="#1E1B4B" />
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8B5CF6" />
+      <stop offset="100%" stop-color="#6D28D9" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="url(#bg)" />
+  <rect x="40" y="40" width="432" height="432" rx="72" fill="none" stroke="#8B5CF6" stroke-opacity="0.28" stroke-width="6" />
+  <!-- Stylized QR Frame -->
+  <g transform="translate(116, 116)">
+    <!-- Top-left finder -->
+    <rect x="0" y="0" width="92" height="92" rx="16" fill="none" stroke="url(#accent)" stroke-width="18" />
+    <rect x="30" y="30" width="32" height="32" rx="6" fill="#F8FAFC" />
+    <!-- Top-right finder -->
+    <rect x="188" y="0" width="92" height="92" rx="16" fill="none" stroke="url(#accent)" stroke-width="18" />
+    <rect x="218" y="30" width="32" height="32" rx="6" fill="#F8FAFC" />
+    <!-- Bottom-left finder -->
+    <rect x="0" y="188" width="92" height="92" rx="16" fill="none" stroke="url(#accent)" stroke-width="18" />
+    <rect x="30" y="218" width="32" height="32" rx="6" fill="#F8FAFC" />
+    <!-- Center Scan Line & Check / Pay Grid -->
+    <rect x="122" y="22" width="36" height="36" rx="8" fill="#A78BFA" />
+    <rect x="122" y="122" width="36" height="36" rx="8" fill="#F8FAFC" />
+    <rect x="188" y="122" width="36" height="36" rx="8" fill="#A78BFA" />
+    <rect x="244" y="122" width="36" height="36" rx="8" fill="#7C3AED" />
+    <rect x="122" y="188" width="36" height="36" rx="8" fill="#7C3AED" />
+    <rect x="188" y="188" width="92" height="92" rx="18" fill="url(#accent)" />
+    <path d="M214 234 L229 249 L258 218" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" />
+  </g>
+</svg>

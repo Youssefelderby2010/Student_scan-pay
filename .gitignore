@@ -1,0 +1,16 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+5522
+5522-shm
+5522-wal
+*.zip
