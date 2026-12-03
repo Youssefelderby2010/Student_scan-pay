@@ -10,7 +10,7 @@
 
   html {
     font-family: var(--font-body);
-    background-color: #070B19;
+    background-color: #060A17;
     color: #F1F5F9;
     direction: rtl;
   }
@@ -24,6 +24,15 @@
   a[href],
   select:not(:disabled) {
     cursor: pointer;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid rgba(139, 92, 246, 0.75);
+    outline-offset: 2px;
   }
 }
 

@@ -33,28 +33,42 @@ import {LoginPage} from './pages/LoginPage';
 import {PublicRegisterPage} from './pages/PublicRegisterPage';
 import {StudentPortalPage} from './pages/StudentPortalPage';
 import type {AuthUser, MonthlyFeeRecord, NotificationRecord, UserRole} from './types';
-import {ROLE_LABELS} from './types';
+import {ROLE_LABELS, formatTimeArabic} from './types';
 
 interface NavItem {
   id: NavSection;
   label: string;
+  group: 'main' | 'academic' | 'finance';
   icon: React.FC<{className?: string}>;
   roles: UserRole[];
 }
 
 const NAV_ITEMS: NavItem[] = [
-  {id: 'dashboard', label: 'لوحة التحكم', icon: LayoutDashboard, roles: ['admin', 'teacher', 'accountant', 'attendance_operator']},
-  {id: 'registrations', label: 'طلبات التسجيل', icon: UserPlus, roles: ['admin']},
-  {id: 'students', label: 'الطلاب', icon: Users, roles: ['admin', 'teacher', 'accountant']},
-  {id: 'scanner', label: 'ماسح الـ QR', icon: QrCode, roles: ['admin', 'teacher', 'attendance_operator']},
-  {id: 'attendance', label: 'الحضور', icon: CalendarCheck, roles: ['admin', 'teacher', 'attendance_operator']},
-  {id: 'teachers', label: 'المعلمون', icon: GraduationCap, roles: ['admin', 'accountant']},
-  {id: 'groups', label: 'المجموعات', icon: BookOpen, roles: ['admin', 'teacher', 'accountant']},
-  {id: 'subscriptions', label: 'الاشتراكات الشهرية', icon: Receipt, roles: ['admin', 'accountant', 'teacher']},
-  {id: 'payments', label: 'المدفوعات', icon: CreditCard, roles: ['admin', 'accountant', 'teacher']},
-  {id: 'reports', label: 'التقارير المالية', icon: BarChart3, roles: ['admin', 'accountant', 'teacher']},
-  {id: 'settings', label: 'الإعدادات', icon: Settings, roles: ['admin']},
+  {id: 'dashboard', label: 'لوحة التحكم', group: 'main', icon: LayoutDashboard, roles: ['admin', 'teacher', 'accountant', 'attendance_operator']},
+  {id: 'registrations', label: 'طلبات التسجيل', group: 'main', icon: UserPlus, roles: ['admin']},
+  {id: 'students', label: 'الطلاب', group: 'main', icon: Users, roles: ['admin', 'teacher', 'accountant']},
+  {id: 'scanner', label: 'ماسح الـ QR', group: 'academic', icon: QrCode, roles: ['admin', 'teacher', 'attendance_operator']},
+  {id: 'attendance', label: 'الحضور والغياب', group: 'academic', icon: CalendarCheck, roles: ['admin', 'teacher', 'attendance_operator']},
+  {id: 'teachers', label: 'المعلمون', group: 'academic', icon: GraduationCap, roles: ['admin', 'accountant']},
+  {id: 'groups', label: 'المجموعات', group: 'academic', icon: BookOpen, roles: ['admin', 'teacher', 'accountant']},
+  {id: 'subscriptions', label: 'الاشتراكات الشهرية', group: 'finance', icon: Receipt, roles: ['admin', 'accountant', 'teacher']},
+  {id: 'payments', label: 'المدفوعات', group: 'finance', icon: CreditCard, roles: ['admin', 'accountant', 'teacher']},
+  {id: 'reports', label: 'التقارير المالية', group: 'finance', icon: BarChart3, roles: ['admin', 'accountant', 'teacher']},
+  {id: 'settings', label: 'الإعدادات', group: 'finance', icon: Settings, roles: ['admin']},
 ];
+
+const NAV_GROUP_LABELS: Record<'main' | 'academic' | 'finance', string> = {
+  main: 'الأساسية والطلاب',
+  academic: 'الحضور والأكاديمية',
+  finance: 'المالية والإدارة',
+};
+
+function getInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'م';
+  if (parts.length === 1) return parts[0].slice(0, 2);
+  return `${parts[0][0]}${parts[1][0]}`;
+}
 
 export default function App() {
   const [routeMode, setRouteMode] = useState<'app' | 'register'>(() =>
@@ -146,6 +160,8 @@ export default function App() {
     setAuthToken(null);
     setUser(null);
     setNotifications([]);
+    setNotifOpen(false);
+    setMobileMenuOpen(false);
     loadBootStatus();
   };
 
@@ -153,6 +169,17 @@ export default function App() {
     if (!user) return [];
     return NAV_ITEMS.filter((item) => item.roles.includes(user.role));
   }, [user]);
+
+  const groupedNav = useMemo(() => {
+    const groups: Array<{key: 'main' | 'academic' | 'finance'; label: string; items: NavItem[]}> = [];
+    for (const key of ['main', 'academic', 'finance'] as const) {
+      const items = allowedNavItems.filter((item) => item.group === key);
+      if (items.length > 0) {
+        groups.push({key, label: NAV_GROUP_LABELS[key], items});
+      }
+    }
+    return groups;
+  }, [allowedNavItems]);
 
   const unreadCount = useMemo(
     () => notifications.filter((n) => n.is_read === 0).length,
@@ -168,10 +195,19 @@ export default function App() {
     }
   };
 
+  const handleSelectSection = (section: NavSection) => {
+    setActiveSection(section);
+    setMobileMenuOpen(false);
+    setNotifOpen(false);
+  };
+
   if (bootLoading) {
     return (
-      <div className="min-h-screen bg-[#070B19] flex items-center justify-center text-sm text-slate-400">
-        جاري تشغيل Student Scan & Pay...
+      <div className="min-h-screen bg-[#060A17] flex flex-col items-center justify-center gap-3 text-sm text-slate-400">
+        <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-violet-600/25 to-sky-500/20 border border-violet-500/30 flex items-center justify-center">
+          <QrCode className="w-6 h-6 text-violet-400" />
+        </div>
+        <span>جاري تشغيل Student Scan & Pay...</span>
       </div>
     );
   }
@@ -221,51 +257,71 @@ export default function App() {
 
   const currentNavMeta = allowedNavItems.find((i) => i.id === activeSection) || allowedNavItems[0];
 
-  return (
-    <div className="min-h-screen bg-[#070B19] text-[#F1F5F9] flex">
-      {/* Desktop Sidebar (RTL Right Side) */}
-      <aside className="no-print hidden lg:flex lg:flex-col w-64 shrink-0 border-l border-slate-800/90 bg-[#0B1124]">
-        <div className="h-16 px-5 border-b border-slate-800/80 flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-violet-600/20 border border-violet-500/40 flex items-center justify-center shrink-0">
-            <QrCode className="w-5 h-5 text-violet-400" />
-          </div>
-          <div className="min-w-0">
-            <div className="font-display text-sm font-bold text-white truncate">{centerName}</div>
-            <div className="text-[11px] text-slate-400 truncate">{ROLE_LABELS[user.role]}</div>
-          </div>
-        </div>
-
-        <nav className="flex-1 overflow-y-auto p-3 space-y-1">
-          {allowedNavItems.map((item) => {
+  const renderSidebarNav = (isMobile: boolean) => (
+    <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-5" aria-label="التنقل الرئيسي">
+      {groupedNav.map((group) => (
+        <div key={group.key} className="space-y-1">
+          <p className="px-3 pb-1 text-[11px] font-semibold text-slate-500">{group.label}</p>
+          {group.items.map((item) => {
             const Icon = item.icon;
             const active = activeSection === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveSection(item.id)}
-                className={`w-full flex items-center gap-3 rounded-lg px-3.5 py-2.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                onClick={() => handleSelectSection(item.id)}
+                className={`w-full flex items-center gap-3 rounded-xl px-3.5 ${
+                  isMobile ? 'min-h-[46px] py-3 text-sm' : 'min-h-[42px] py-2.5 text-[13px]'
+                } font-semibold transition-all duration-150 whitespace-nowrap ${
                   active
-                    ? 'bg-violet-600 text-white'
+                    ? 'bg-gradient-to-l from-violet-600 to-indigo-600 text-white shadow-sm shadow-violet-950/60'
                     : 'text-slate-300 hover:bg-slate-800/60 hover:text-white'
                 }`}
               >
-                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-white' : 'text-slate-400'}`} />
+                <Icon
+                  className={`w-4 h-4 shrink-0 ${
+                    active ? 'text-sky-200' : 'text-slate-400'
+                  }`}
+                />
                 <span className="truncate">{item.label}</span>
               </button>
             );
           })}
-        </nav>
+        </div>
+      ))}
+    </nav>
+  );
+
+  return (
+    <div className="min-h-screen bg-[#060A17] text-[#F1F5F9] flex">
+      {/* Desktop Sidebar (RTL Right Side) */}
+      <aside className="no-print hidden lg:flex lg:flex-col w-64 shrink-0 border-l border-slate-800/80 bg-[#0B1124]">
+        <div className="h-16 px-5 border-b border-slate-800/80 flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-violet-600 to-sky-500 flex items-center justify-center shrink-0 shadow-sm shadow-violet-950/60">
+            <QrCode className="w-5 h-5 text-white" />
+          </div>
+          <div className="min-w-0">
+            <div className="font-display text-sm font-bold text-white truncate">{centerName}</div>
+            <div className="text-[11px] text-sky-300/80 truncate">{ROLE_LABELS[user.role]}</div>
+          </div>
+        </div>
+
+        {renderSidebarNav(false)}
 
         <div className="p-4 border-t border-slate-800/80 space-y-3">
-          <div className="text-xs">
-            <p className="font-bold text-white truncate">{user.full_name}</p>
-            <p className="font-mono-num text-[11px] text-slate-400 truncate">{user.username}</p>
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-full bg-gradient-to-br from-violet-600/30 to-sky-500/30 border border-violet-500/35 flex items-center justify-center text-xs font-bold text-violet-200 shrink-0">
+              {getInitials(user.full_name)}
+            </div>
+            <div className="min-w-0 text-xs">
+              <p className="font-bold text-white truncate">{user.full_name}</p>
+              <p className="font-mono-num text-[11px] text-slate-400 truncate">{user.username}</p>
+            </div>
           </div>
           <button
             type="button"
             onClick={handleLogout}
-            className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-slate-700 bg-[#111831] py-2 text-xs font-semibold text-slate-200 hover:border-rose-500/50 hover:text-rose-300 transition-colors"
+            className="w-full min-h-[40px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-800 bg-[#0F172E] py-2 text-xs font-semibold text-slate-200 hover:border-rose-500/50 hover:text-rose-300 transition-colors"
           >
             <LogOut className="w-3.5 h-3.5" />
             <span>تسجيل الخروج</span>
@@ -273,48 +329,47 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Mobile Drawer */}
+      {/* Mobile Slide-Over Drawer */}
       {mobileMenuOpen && (
         <div className="no-print fixed inset-0 z-50 lg:hidden flex">
-          <div className="fixed inset-0 bg-black/70" onClick={() => setMobileMenuOpen(false)} />
-          <aside className="relative z-10 w-72 max-w-[82vw] bg-[#0B1124] border-l border-slate-800 flex flex-col h-full">
-            <div className="h-16 px-5 border-b border-slate-800 flex items-center justify-between">
-              <span className="font-display text-sm font-bold text-white truncate">{centerName}</span>
+          <div
+            className="fixed inset-0 bg-[#030612]/75 backdrop-blur-xs"
+            onClick={() => setMobileMenuOpen(false)}
+          />
+          <aside className="relative z-10 w-72 max-w-[84vw] bg-[#0B1124] border-l border-slate-800 flex flex-col h-full shadow-2xl">
+            <div className="h-16 px-4 border-b border-slate-800/80 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-violet-600 to-sky-500 flex items-center justify-center shrink-0">
+                  <QrCode className="w-4 h-4 text-white" />
+                </div>
+                <span className="font-display text-sm font-bold text-white truncate">{centerName}</span>
+              </div>
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
-                className="p-1.5 text-slate-400 hover:text-white"
+                className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-white"
+                aria-label="إغلاق القائمة"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <nav className="flex-1 overflow-y-auto p-3 space-y-1">
-              {allowedNavItems.map((item) => {
-                const Icon = item.icon;
-                const active = activeSection === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveSection(item.id);
-                      setMobileMenuOpen(false);
-                    }}
-                    className={`w-full flex items-center gap-3 rounded-lg px-3.5 py-3 text-xs font-semibold ${
-                      active ? 'bg-violet-600 text-white' : 'text-slate-300 hover:bg-slate-800/60'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
-            </nav>
-            <div className="p-4 border-t border-slate-800">
+
+            {renderSidebarNav(true)}
+
+            <div className="p-4 border-t border-slate-800/80 space-y-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-full bg-gradient-to-br from-violet-600/30 to-sky-500/30 border border-violet-500/35 flex items-center justify-center text-xs font-bold text-violet-200 shrink-0">
+                  {getInitials(user.full_name)}
+                </div>
+                <div className="min-w-0 text-xs">
+                  <p className="font-bold text-white truncate">{user.full_name}</p>
+                  <p className="text-[11px] text-slate-400 truncate">{ROLE_LABELS[user.role]}</p>
+                </div>
+              </div>
               <button
                 type="button"
                 onClick={handleLogout}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-slate-700 py-2.5 text-xs font-semibold text-rose-300"
+                className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-700 bg-[#0F172E] py-2.5 text-xs font-semibold text-rose-300 hover:border-rose-500/50"
               >
                 <LogOut className="w-4 h-4" />
                 <span>تسجيل الخروج</span>
@@ -327,61 +382,79 @@ export default function App() {
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0">
         {/* Sticky Top Header */}
-        <header className="no-print sticky top-0 z-30 h-16 border-b border-slate-800/90 bg-[#0B1124]/95 backdrop-blur-sm px-4 sm:px-6 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="no-print sticky top-0 z-30 h-16 border-b border-slate-800/80 bg-[#0B1124]/92 backdrop-blur-md px-3 sm:px-6 flex items-center justify-between gap-3">
+          {/* System Name & Current Page */}
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden rounded-lg border border-slate-700 p-2 text-slate-300 hover:text-white"
+              className="lg:hidden min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-xl border border-slate-800 bg-[#0F172E] text-slate-200 hover:border-violet-500/50 hover:text-white shrink-0"
               aria-label="فتح القائمة"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <h1 className="font-display text-base sm:text-lg font-bold text-white truncate">
-              {currentNavMeta?.label || 'لوحة التحكم'}
-            </h1>
+            <div className="min-w-0 flex items-center gap-2 text-sm sm:text-base">
+              <span className="font-display font-bold text-white truncate lg:hidden">
+                {centerName}
+              </span>
+              <span className="hidden lg:inline font-display font-bold text-white whitespace-nowrap">
+                {centerName}
+              </span>
+              <span className="text-slate-600 hidden sm:inline" aria-hidden="true">/</span>
+              <h1 className="font-display text-sm sm:text-base font-semibold text-sky-300 truncate hidden sm:block">
+                {currentNavMeta?.label || 'لوحة التحكم'}
+              </h1>
+            </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
-            <PWAInstallButton compact />
+          {/* Right Controls: PWA Install, Notifications, User Identity */}
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            <div className="hidden sm:block">
+              <PWAInstallButton compact />
+            </div>
 
-            {/* Notifications Button (Admin) */}
-            {user.role === 'admin' && (
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setNotifOpen((v) => !v);
-                    loadNotifications();
-                  }}
-                  className="relative rounded-lg border border-slate-700 bg-[#111831] p-2 text-slate-300 hover:border-violet-500/50 hover:text-white"
-                  aria-label="الإشعارات"
-                >
-                  <Bell className="w-4 h-4" />
-                  {unreadCount > 0 && (
-                    <span className="absolute -top-1 -left-1 min-w-[18px] h-[18px] rounded-full bg-violet-600 px-1 text-[10px] font-mono-num font-bold text-white flex items-center justify-center">
-                      {unreadCount}
-                    </span>
-                  )}
-                </button>
+            {/* Notifications Bell */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setNotifOpen((v) => !v);
+                  loadNotifications();
+                }}
+                className="relative min-w-[42px] min-h-[42px] inline-flex items-center justify-center rounded-xl border border-slate-800 bg-[#0F172E] text-slate-300 hover:border-violet-500/50 hover:text-white transition-colors"
+                aria-label="الإشعارات"
+              >
+                <Bell className="w-4 h-4" />
+                {unreadCount > 0 && (
+                  <span className="absolute -top-1 -left-1 min-w-[18px] h-[18px] rounded-full bg-gradient-to-r from-violet-600 to-sky-500 px-1 text-[10px] font-mono-num font-bold text-white flex items-center justify-center">
+                    {unreadCount}
+                  </span>
+                )}
+              </button>
 
-                {notifOpen && (
-                  <div className="absolute left-0 mt-2 w-80 max-w-[90vw] rounded-xl border border-slate-700 bg-[#0F172A] shadow-2xl overflow-hidden z-40">
+              {notifOpen && (
+                <>
+                  <div className="fixed inset-0 z-30" onClick={() => setNotifOpen(false)} />
+                  <div className="absolute left-0 mt-2 w-80 max-w-[92vw] rounded-2xl border border-slate-800 bg-[#0E162B] shadow-2xl overflow-hidden z-40">
                     <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
-                      <span className="text-xs font-bold text-white">الإشعارات ({unreadCount} غير مقروء)</span>
+                      <span className="text-xs font-bold text-white">
+                        الإشعارات ({unreadCount} غير مقروء)
+                      </span>
                       {unreadCount > 0 && (
                         <button
                           type="button"
                           onClick={handleMarkAllRead}
-                          className="text-[11px] text-violet-400 hover:text-violet-300"
+                          className="text-[11px] font-semibold text-sky-400 hover:text-sky-300"
                         >
                           تحديد الكل كمقروء
                         </button>
                       )}
                     </div>
-                    <div className="max-h-72 overflow-y-auto divide-y divide-slate-800">
+                    <div className="max-h-72 overflow-y-auto divide-y divide-slate-800/80">
                       {notifications.length === 0 ? (
-                        <p className="p-6 text-center text-xs text-slate-500">لا توجد إشعارات.</p>
+                        <p className="p-6 text-center text-xs text-slate-400">
+                          لا توجد إشعارات جديدة حالياً.
+                        </p>
                       ) : (
                         notifications.map((n) => (
                           <button
@@ -389,36 +462,56 @@ export default function App() {
                             type="button"
                             onClick={() => {
                               setNotifOpen(false);
-                              if (n.type === 'registration') setActiveSection('registrations');
+                              if (n.type === 'registration' && user.role === 'admin') {
+                                setActiveSection('registrations');
+                              }
                               apiRequest(`/api/notifications/${n.id}/read`, {method: 'PATCH'}).catch(() => {});
                               setNotifications((prev) =>
                                 prev.map((x) => (x.id === n.id ? {...x, is_read: 1} : x))
                               );
                             }}
                             className={`w-full text-right p-3.5 hover:bg-slate-800/40 transition-colors ${
-                              n.is_read === 0 ? 'bg-violet-950/20' : ''
+                              n.is_read === 0 ? 'bg-violet-950/25' : ''
                             }`}
                           >
-                            <p className="text-xs font-bold text-white">{n.title}</p>
-                            <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">{n.message}</p>
+                            <div className="flex items-center justify-between gap-2">
+                              <p className="text-xs font-bold text-white truncate">{n.title}</p>
+                              <span className="text-[10px] font-mono-num text-slate-500 shrink-0">
+                                {formatTimeArabic(n.created_at)}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">{n.message}</p>
                           </button>
                         ))
                       )}
                     </div>
                   </div>
-                )}
+                </>
+              )}
+            </div>
+
+            {/* User Display in Header */}
+            <div className="flex items-center gap-2.5 pr-1 border-r border-slate-800/80">
+              <div className="w-9 h-9 rounded-full bg-gradient-to-br from-violet-600/35 to-sky-500/35 border border-violet-500/40 flex items-center justify-center text-xs font-bold text-white shrink-0">
+                {getInitials(user.full_name)}
               </div>
-            )}
+              <div className="hidden md:block min-w-0 max-w-[160px]">
+                <p className="text-xs font-bold text-white truncate leading-tight">{user.full_name}</p>
+                <p className="text-[11px] text-slate-400 truncate leading-tight mt-0.5">
+                  {ROLE_LABELS[user.role]}
+                </p>
+              </div>
+            </div>
           </div>
         </header>
 
         {/* Active Module Viewport */}
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 p-3.5 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
           {activeSection === 'dashboard' && (
             <DashboardModule
               user={user}
               currencyLabel={currencyLabel}
-              onNavigate={setActiveSection}
+              onNavigate={handleSelectSection}
               onOpenPublicRegister={() => navigateRoute('register')}
             />
           )}

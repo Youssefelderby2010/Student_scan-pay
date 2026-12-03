@@ -741,14 +741,35 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
       if (user.role === 'teacher' && user.teacher_id != null) {
         const tid = user.teacher_id;
-        const [tg, as_, ta, mc, ob, rp] = await Promise.all([
+        const [tg, as_, ta, mc, tc, mb, ob, rp, rs, pm, fm, ss] = await Promise.all([
           db.prepare(`SELECT COUNT(*) as c FROM groups WHERE teacher_id = ? AND status != 'archived'`).bind(tid).first<{c: number}>(),
           db.prepare(`SELECT COUNT(DISTINCT sg.student_id) as c FROM student_groups sg JOIN groups g ON g.id = sg.group_id JOIN students s ON s.id = sg.student_id WHERE g.teacher_id = ? AND sg.status = 'active' AND s.status = 'approved'`).bind(tid).first<{c: number}>(),
           db.prepare(`SELECT COUNT(*) as c FROM attendance a JOIN groups g ON g.id = a.group_id WHERE g.teacher_id = ? AND a.session_date = ?`).bind(tid, today).first<{c: number}>(),
           db.prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE teacher_id = ? AND billing_month = ? AND is_reversed = 0`).bind(tid, currentMonth).first<{total: number}>(),
+          db.prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE teacher_id = ? AND is_reversed = 0`).bind(tid).first<{total: number}>(),
+          db.prepare(`SELECT COALESCE(SUM(mf.final_amount), 0) as total FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id WHERE g.teacher_id = ? AND mf.billing_month = ?`).bind(tid, currentMonth).first<{total: number}>(),
           db.prepare(`SELECT COALESCE(SUM(mf.remaining_amount), 0) as total FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id WHERE g.teacher_id = ? AND mf.status IN ('unpaid', 'partial')`).bind(tid).first<{total: number}>(),
-          db.prepare(`SELECT p.id, p.transaction_number, p.amount, p.payment_method, p.payment_date, p.billing_month, s.full_name as student_name, s.student_code, g.name as group_name FROM payments p JOIN students s ON s.id = p.student_id JOIN groups g ON g.id = p.group_id WHERE p.teacher_id = ? AND p.is_reversed = 0 ORDER BY p.created_at DESC LIMIT 6`).bind(tid).all(),
+          db.prepare(`SELECT p.id, p.transaction_number, p.amount, p.payment_method, p.payment_date, p.billing_month, p.is_reversed, s.full_name as student_name, s.student_code, g.name as group_name FROM payments p JOIN students s ON s.id = p.student_id JOIN groups g ON g.id = p.group_id WHERE p.teacher_id = ? ORDER BY p.created_at DESC LIMIT 6`).bind(tid).all(),
+          db.prepare(`SELECT DISTINCT s.id as student_id, s.student_code, s.full_name, s.phone, s.stage, s.grade, s.status, s.created_at, g.name as preferred_group_name FROM student_groups sg JOIN groups g ON g.id = sg.group_id JOIN students s ON s.id = sg.student_id WHERE g.teacher_id = ? AND sg.status = 'active' AND s.status != 'archived' ORDER BY s.created_at DESC LIMIT 6`).bind(tid).all(),
+          db.prepare(`SELECT billing_month, COUNT(*) as tx_count, COALESCE(SUM(amount), 0) as collected FROM payments WHERE teacher_id = ? AND is_reversed = 0 GROUP BY billing_month ORDER BY billing_month DESC LIMIT 6`).bind(tid).all<{billing_month: string; tx_count: number; collected: number}>(),
+          db.prepare(`SELECT mf.billing_month, COALESCE(SUM(mf.final_amount), 0) as billed, COALESCE(SUM(mf.remaining_amount), 0) as remaining FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id WHERE g.teacher_id = ? GROUP BY mf.billing_month ORDER BY mf.billing_month DESC LIMIT 6`).bind(tid).all<{billing_month: string; billed: number; remaining: number}>(),
+          db.prepare(`SELECT mf.status, COUNT(*) as count, COALESCE(SUM(mf.final_amount), 0) as total_billed, COALESCE(SUM(mf.paid_amount), 0) as total_paid, COALESCE(SUM(mf.remaining_amount), 0) as total_remaining FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id WHERE g.teacher_id = ? AND mf.billing_month = ? GROUP BY mf.status`).bind(tid, currentMonth).all(),
         ]);
+
+        const trendMap = new Map<string, {billing_month: string; collected: number; billed: number; remaining: number; tx_count: number}>();
+        for (const f of fm.results) {
+          trendMap.set(f.billing_month, {billing_month: f.billing_month, collected: 0, billed: f.billed, remaining: f.remaining, tx_count: 0});
+        }
+        for (const p of pm.results) {
+          const cur = trendMap.get(p.billing_month) || {billing_month: p.billing_month, collected: 0, billed: 0, remaining: 0, tx_count: 0};
+          cur.collected = p.collected;
+          cur.tx_count = p.tx_count;
+          trendMap.set(p.billing_month, cur);
+        }
+        const monthlyTrend = Array.from(trendMap.values())
+          .sort((a, b) => a.billing_month.localeCompare(b.billing_month))
+          .slice(-6);
+
         return json({
           kpis: {
             totalStudents: as_?.c || 0,
@@ -758,16 +779,21 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
             totalGroups: tg?.c || 0,
             todayAttendance: ta?.c || 0,
             monthlyCollected: mc?.total || 0,
+            totalCollected: tc?.total || 0,
+            monthlyBilled: mb?.total || 0,
             outstandingBalance: ob?.total || 0,
           },
           currentMonth,
           today,
           recentRegistrations: [],
+          recentStudents: rs.results,
           recentPayments: rp.results,
+          monthlyTrend,
+          subscriptionSummary: ss.results,
         });
       }
 
-      const [ts, pr, as_, tt, tg, ta, mc, ob, rr, rp] = await Promise.all([
+      const [ts, pr, as_, tt, tg, ta, mc, tc, mb, ob, rr, rs, rp, pm, fm, ss] = await Promise.all([
         db.prepare(`SELECT COUNT(*) as c FROM students WHERE status != 'archived'`).first<{c: number}>(),
         db.prepare(`SELECT COUNT(*) as c FROM student_registration_requests WHERE status = 'pending'`).first<{c: number}>(),
         db.prepare(`SELECT COUNT(*) as c FROM students WHERE status = 'approved'`).first<{c: number}>(),
@@ -775,10 +801,31 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         db.prepare(`SELECT COUNT(*) as c FROM groups WHERE status = 'active'`).first<{c: number}>(),
         db.prepare(`SELECT COUNT(*) as c FROM attendance WHERE session_date = ?`).bind(today).first<{c: number}>(),
         db.prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE billing_month = ? AND is_reversed = 0`).bind(currentMonth).first<{total: number}>(),
+        db.prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE is_reversed = 0`).first<{total: number}>(),
+        db.prepare(`SELECT COALESCE(SUM(final_amount), 0) as total FROM monthly_fees WHERE billing_month = ?`).bind(currentMonth).first<{total: number}>(),
         db.prepare(`SELECT COALESCE(SUM(remaining_amount), 0) as total FROM monthly_fees WHERE status IN ('unpaid', 'partial')`).first<{total: number}>(),
         db.prepare(`SELECT r.id as request_id, r.status, r.created_at, s.id as student_id, s.student_code, s.full_name, s.phone, s.stage, s.grade, t.full_name as preferred_teacher_name, g.name as preferred_group_name FROM student_registration_requests r JOIN students s ON s.id = r.student_id LEFT JOIN teachers t ON t.id = r.preferred_teacher_id LEFT JOIN groups g ON g.id = r.preferred_group_id ORDER BY r.created_at DESC LIMIT 6`).all(),
+        db.prepare(`SELECT s.id as student_id, s.student_code, s.full_name, s.phone, s.stage, s.grade, s.status, s.created_at, (SELECT g.name FROM student_groups sg JOIN groups g ON g.id = sg.group_id WHERE sg.student_id = s.id AND sg.status = 'active' LIMIT 1) as preferred_group_name FROM students s WHERE s.status != 'archived' ORDER BY s.created_at DESC LIMIT 6`).all(),
         db.prepare(`SELECT p.id, p.transaction_number, p.amount, p.payment_method, p.payment_date, p.billing_month, p.is_reversed, s.full_name as student_name, s.student_code, g.name as group_name, t.full_name as teacher_name FROM payments p JOIN students s ON s.id = p.student_id JOIN groups g ON g.id = p.group_id JOIN teachers t ON t.id = p.teacher_id ORDER BY p.created_at DESC LIMIT 6`).all(),
+        db.prepare(`SELECT billing_month, COUNT(*) as tx_count, COALESCE(SUM(amount), 0) as collected FROM payments WHERE is_reversed = 0 GROUP BY billing_month ORDER BY billing_month DESC LIMIT 6`).all<{billing_month: string; tx_count: number; collected: number}>(),
+        db.prepare(`SELECT billing_month, COALESCE(SUM(final_amount), 0) as billed, COALESCE(SUM(remaining_amount), 0) as remaining FROM monthly_fees GROUP BY billing_month ORDER BY billing_month DESC LIMIT 6`).all<{billing_month: string; billed: number; remaining: number}>(),
+        db.prepare(`SELECT status, COUNT(*) as count, COALESCE(SUM(final_amount), 0) as total_billed, COALESCE(SUM(paid_amount), 0) as total_paid, COALESCE(SUM(remaining_amount), 0) as total_remaining FROM monthly_fees WHERE billing_month = ? GROUP BY status`).bind(currentMonth).all(),
       ]);
+
+      const trendMap = new Map<string, {billing_month: string; collected: number; billed: number; remaining: number; tx_count: number}>();
+      for (const f of fm.results) {
+        trendMap.set(f.billing_month, {billing_month: f.billing_month, collected: 0, billed: f.billed, remaining: f.remaining, tx_count: 0});
+      }
+      for (const p of pm.results) {
+        const cur = trendMap.get(p.billing_month) || {billing_month: p.billing_month, collected: 0, billed: 0, remaining: 0, tx_count: 0};
+        cur.collected = p.collected;
+        cur.tx_count = p.tx_count;
+        trendMap.set(p.billing_month, cur);
+      }
+      const monthlyTrend = Array.from(trendMap.values())
+        .sort((a, b) => a.billing_month.localeCompare(b.billing_month))
+        .slice(-6);
+
       return json({
         kpis: {
           totalStudents: ts?.c || 0,
@@ -788,12 +835,17 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           totalGroups: tg?.c || 0,
           todayAttendance: ta?.c || 0,
           monthlyCollected: mc?.total || 0,
+          totalCollected: tc?.total || 0,
+          monthlyBilled: mb?.total || 0,
           outstandingBalance: ob?.total || 0,
         },
         currentMonth,
         today,
         recentRegistrations: rr.results,
+        recentStudents: rs.results,
         recentPayments: rp.results,
+        monthlyTrend,
+        subscriptionSummary: ss.results,
       });
     }
 

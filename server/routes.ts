@@ -601,6 +601,23 @@ export function createApiRouter(): Router {
           )
           .get(tid, currentMonth) as {total: number}
       ).total;
+      const totalCollected = (
+        db
+          .prepare(
+            `SELECT COALESCE(SUM(amount), 0) as total FROM payments
+             WHERE teacher_id = ? AND is_reversed = 0`
+          )
+          .get(tid) as {total: number}
+      ).total;
+      const monthlyBilled = (
+        db
+          .prepare(
+            `SELECT COALESCE(SUM(mf.final_amount), 0) as total
+             FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id
+             WHERE g.teacher_id = ? AND mf.billing_month = ?`
+          )
+          .get(tid, currentMonth) as {total: number}
+      ).total;
       const outstandingBalance = (
         db
           .prepare(
@@ -613,15 +630,66 @@ export function createApiRouter(): Router {
       ).total;
       const recentPayments = db
         .prepare(
-          `SELECT p.id, p.transaction_number, p.amount, p.payment_method, p.payment_date, p.billing_month,
+          `SELECT p.id, p.transaction_number, p.amount, p.payment_method, p.payment_date, p.billing_month, p.is_reversed,
                   s.full_name as student_name, s.student_code, g.name as group_name
            FROM payments p
            JOIN students s ON s.id = p.student_id
            JOIN groups g ON g.id = p.group_id
-           WHERE p.teacher_id = ? AND p.is_reversed = 0
+           WHERE p.teacher_id = ?
            ORDER BY p.created_at DESC LIMIT 6`
         )
         .all(tid);
+      const recentStudents = db
+        .prepare(
+          `SELECT DISTINCT s.id as student_id, s.student_code, s.full_name, s.phone, s.stage, s.grade, s.status, s.created_at,
+                  g.name as preferred_group_name
+           FROM student_groups sg
+           JOIN groups g ON g.id = sg.group_id
+           JOIN students s ON s.id = sg.student_id
+           WHERE g.teacher_id = ? AND sg.status = 'active' AND s.status != 'archived'
+           ORDER BY s.created_at DESC LIMIT 6`
+        )
+        .all(tid);
+
+      const payMonths = db
+        .prepare(
+          `SELECT billing_month, COUNT(*) as tx_count, COALESCE(SUM(amount), 0) as collected
+           FROM payments WHERE teacher_id = ? AND is_reversed = 0
+           GROUP BY billing_month ORDER BY billing_month DESC LIMIT 6`
+        )
+        .all(tid) as Array<{billing_month: string; tx_count: number; collected: number}>;
+      const feeMonths = db
+        .prepare(
+          `SELECT mf.billing_month, COALESCE(SUM(mf.final_amount), 0) as billed, COALESCE(SUM(mf.remaining_amount), 0) as remaining
+           FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id
+           WHERE g.teacher_id = ?
+           GROUP BY mf.billing_month ORDER BY mf.billing_month DESC LIMIT 6`
+        )
+        .all(tid) as Array<{billing_month: string; billed: number; remaining: number}>;
+
+      const trendMap = new Map<string, {billing_month: string; collected: number; billed: number; remaining: number; tx_count: number}>();
+      for (const f of feeMonths) {
+        trendMap.set(f.billing_month, {billing_month: f.billing_month, collected: 0, billed: f.billed, remaining: f.remaining, tx_count: 0});
+      }
+      for (const p of payMonths) {
+        const cur = trendMap.get(p.billing_month) || {billing_month: p.billing_month, collected: 0, billed: 0, remaining: 0, tx_count: 0};
+        cur.collected = p.collected;
+        cur.tx_count = p.tx_count;
+        trendMap.set(p.billing_month, cur);
+      }
+      const monthlyTrend = Array.from(trendMap.values())
+        .sort((a, b) => a.billing_month.localeCompare(b.billing_month))
+        .slice(-6);
+
+      const subscriptionSummary = db
+        .prepare(
+          `SELECT mf.status, COUNT(*) as count, COALESCE(SUM(mf.final_amount), 0) as total_billed,
+                  COALESCE(SUM(mf.paid_amount), 0) as total_paid, COALESCE(SUM(mf.remaining_amount), 0) as total_remaining
+           FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id
+           WHERE g.teacher_id = ? AND mf.billing_month = ?
+           GROUP BY mf.status`
+        )
+        .all(tid, currentMonth);
 
       res.json({
         kpis: {
@@ -632,12 +700,17 @@ export function createApiRouter(): Router {
           totalGroups,
           todayAttendance,
           monthlyCollected,
+          totalCollected,
+          monthlyBilled,
           outstandingBalance,
         },
         currentMonth,
         today,
         recentRegistrations: [],
+        recentStudents,
         recentPayments,
+        monthlyTrend,
+        subscriptionSummary,
       });
       return;
     }
@@ -655,6 +728,16 @@ export function createApiRouter(): Router {
     const monthlyCollected = (
       db
         .prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE billing_month = ? AND is_reversed = 0`)
+        .get(currentMonth) as {total: number}
+    ).total;
+    const totalCollected = (
+      db
+        .prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE is_reversed = 0`)
+        .get() as {total: number}
+    ).total;
+    const monthlyBilled = (
+      db
+        .prepare(`SELECT COALESCE(SUM(final_amount), 0) as total FROM monthly_fees WHERE billing_month = ?`)
         .get(currentMonth) as {total: number}
     ).total;
     const outstandingBalance = (
@@ -676,6 +759,16 @@ export function createApiRouter(): Router {
       )
       .all();
 
+    const recentStudents = db
+      .prepare(
+        `SELECT s.id as student_id, s.student_code, s.full_name, s.phone, s.stage, s.grade, s.status, s.created_at,
+                (SELECT g.name FROM student_groups sg JOIN groups g ON g.id = sg.group_id WHERE sg.student_id = s.id AND sg.status = 'active' LIMIT 1) as preferred_group_name
+         FROM students s
+         WHERE s.status != 'archived'
+         ORDER BY s.created_at DESC LIMIT 6`
+      )
+      .all();
+
     const recentPayments = db
       .prepare(
         `SELECT p.id, p.transaction_number, p.amount, p.payment_method, p.payment_date, p.billing_month, p.is_reversed,
@@ -688,6 +781,44 @@ export function createApiRouter(): Router {
       )
       .all();
 
+    const payMonths = db
+      .prepare(
+        `SELECT billing_month, COUNT(*) as tx_count, COALESCE(SUM(amount), 0) as collected
+         FROM payments WHERE is_reversed = 0
+         GROUP BY billing_month ORDER BY billing_month DESC LIMIT 6`
+      )
+      .all() as Array<{billing_month: string; tx_count: number; collected: number}>;
+    const feeMonths = db
+      .prepare(
+        `SELECT billing_month, COALESCE(SUM(final_amount), 0) as billed, COALESCE(SUM(remaining_amount), 0) as remaining
+         FROM monthly_fees
+         GROUP BY billing_month ORDER BY billing_month DESC LIMIT 6`
+      )
+      .all() as Array<{billing_month: string; billed: number; remaining: number}>;
+
+    const trendMap = new Map<string, {billing_month: string; collected: number; billed: number; remaining: number; tx_count: number}>();
+    for (const f of feeMonths) {
+      trendMap.set(f.billing_month, {billing_month: f.billing_month, collected: 0, billed: f.billed, remaining: f.remaining, tx_count: 0});
+    }
+    for (const p of payMonths) {
+      const cur = trendMap.get(p.billing_month) || {billing_month: p.billing_month, collected: 0, billed: 0, remaining: 0, tx_count: 0};
+      cur.collected = p.collected;
+      cur.tx_count = p.tx_count;
+      trendMap.set(p.billing_month, cur);
+    }
+    const monthlyTrend = Array.from(trendMap.values())
+      .sort((a, b) => a.billing_month.localeCompare(b.billing_month))
+      .slice(-6);
+
+    const subscriptionSummary = db
+      .prepare(
+        `SELECT status, COUNT(*) as count, COALESCE(SUM(final_amount), 0) as total_billed,
+                COALESCE(SUM(paid_amount), 0) as total_paid, COALESCE(SUM(remaining_amount), 0) as total_remaining
+         FROM monthly_fees WHERE billing_month = ?
+         GROUP BY status`
+      )
+      .all(currentMonth);
+
     res.json({
       kpis: {
         totalStudents,
@@ -697,12 +828,17 @@ export function createApiRouter(): Router {
         totalGroups,
         todayAttendance,
         monthlyCollected,
+        totalCollected,
+        monthlyBilled,
         outstandingBalance,
       },
       currentMonth,
       today,
       recentRegistrations,
+      recentStudents,
       recentPayments,
+      monthlyTrend,
+      subscriptionSummary,
     });
   });
 
