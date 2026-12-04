@@ -993,12 +993,12 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         .prepare(
           `SELECT id, tenant_id, username, full_name, role
            FROM users
-           WHERE LOWER(username) = ?
+           WHERE tenant_id = ? AND LOWER(username) = ?
              AND role IN ('teacher', 'accountant', 'attendance_operator')
              AND status = 'active'
            LIMIT 1`
         )
-        .bind(lowerUsername)
+        .bind(Number(body.tenant_id) || 1, lowerUsername)
         .first<{id: number; tenant_id: number; username: string; full_name: string; role: string}>();
 
       if (staffRow) {
@@ -1072,8 +1072,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const [keyValid, adminUser] = await Promise.all([
         verifySecretConstantTime(recoveryKey, configuredKey),
         db
-          .prepare(`SELECT id, tenant_id, username, status FROM users WHERE LOWER(username) = ? AND role = 'admin' LIMIT 1`)
-          .bind(username)
+           .prepare(`SELECT id, tenant_id, username, status FROM users WHERE tenant_id = ? AND LOWER(username) = ? AND role = 'admin' LIMIT 1`)
+          .bind(Number(body.tenant_id) || 1, username)
           .first<{id: number; tenant_id: number; username: string; status: string}>(),
       ]);
 
@@ -1592,13 +1592,13 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
         const [dupSlug, dupUser, defaultPriceStr, trialDaysStr, currency] = await Promise.all([
           db.prepare('SELECT id FROM tenants WHERE slug = ?').bind(slug).first(),
-          db.prepare('SELECT id FROM users WHERE LOWER(username) = ?').bind(adminUsername).first(),
+          db.prepare('SELECT id FROM users WHERE tenant_id = ? AND LOWER(username) = ?').bind(1, adminUsername).first(),
           getPlatformSetting(db, 'default_monthly_price', '300'),
           getPlatformSetting(db, 'trial_days', '7'),
           getPlatformSetting(db, 'currency', 'EGP'),
         ]);
         if (dupSlug) return json({error: 'معرّف المؤسسة (Slug) مستخدم بالفعل، يرجى اختيار معرّف آخر.'}, 409);
-        if (dupUser) return json({error: 'اسم مستخدم المدير مستخدم بالفعل في المنصة.'}, 409);
+        // Username uniqueness is scoped to each tenant; duplicate names across institutions are valid.
 
         const monthlyPrice =
           body.monthly_price !== undefined && body.monthly_price !== ''
@@ -1806,8 +1806,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         if (fullName.length < 3 || !/^[a-z0-9._@-]{3,80}$/.test(username) || password.length < 6) {
           return json({error: 'يرجى إدخال الاسم الكامل واسم مستخدم إنجليزي وكلمة مرور (6 أحرف على الأقل).'}, 400);
         }
-        if (await db.prepare('SELECT id FROM users WHERE LOWER(username) = ?').bind(username).first()) {
-          return json({error: 'اسم المستخدم مستخدم بالفعل.'}, 409);
+        if (await db.prepare('SELECT id FROM users WHERE tenant_id = ? AND LOWER(username) = ?').bind(targetTenantId, username).first()) {
+          return json({error: 'اسم المستخدم مستخدم بالفعل داخل هذه المؤسسة.'}, 409);
         }
         const passHash = await hashPasswordWeb(password);
         const ins = await db
@@ -3076,15 +3076,15 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
       if (fullName.length < 3) return json({error: 'يرجى إدخال اسم المعلم الكامل.'}, 400);
       if (!isValidPhone(phone)) return json({error: 'يرجى إدخال رقم هاتف معلم صحيح.'}, 400);
-      if (await db.prepare('SELECT id FROM teachers WHERE phone = ?').bind(phone).first()) {
+      if (await db.prepare('SELECT id FROM teachers WHERE tenant_id = ? AND phone = ?').bind(tenantId, phone).first()) {
         return json({error: 'رقم هاتف المعلم مسجل بالفعل.'}, 409);
       }
       if (createAccount) {
         if (!username || password.length < 6) {
           return json({error: 'لإنشاء حساب دخول للمعلم، يرجى إدخال اسم مستخدم وكلمة مرور (6 أحرف على الأقل).'}, 400);
         }
-        if (await db.prepare('SELECT id FROM users WHERE LOWER(username) = ?').bind(username).first()) {
-          return json({error: 'اسم المستخدم محجوز بالفعل.'}, 409);
+        if (await db.prepare('SELECT id FROM users WHERE tenant_id = ? AND LOWER(username) = ?').bind(tenantId, username).first()) {
+          return json({error: 'اسم المستخدم محجوز بالفعل داخل هذه المؤسسة.'}, 409);
         }
       }
 
@@ -3127,7 +3127,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const subject = cleanText(body.subject ?? existing.subject, 100);
       const notes = cleanText(body.notes ?? existing.notes, 300);
       if (!isValidPhone(phone)) return json({error: 'رقم الهاتف غير صحيح.'}, 400);
-      if (await db.prepare('SELECT id FROM teachers WHERE phone = ? AND id != ?').bind(phone, teacherId).first()) {
+      if (await db.prepare('SELECT id FROM teachers WHERE tenant_id = ? AND phone = ? AND id != ?').bind(tenantId, phone, teacherId).first()) {
         return json({error: 'رقم الهاتف مستخدم لمعلم آخر.'}, 409);
       }
       await db
@@ -4325,8 +4325,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         const tOk = await db.prepare('SELECT id FROM teachers WHERE id = ? AND tenant_id = ?').bind(teacherId, tenantId).first();
         if (!tOk) return json({error: 'المعلم المحدد غير تابع لهذه المؤسسة.'}, 400);
       }
-      if (await db.prepare('SELECT id FROM users WHERE LOWER(username) = ?').bind(username).first()) {
-        return json({error: 'اسم المستخدم مستخدم بالفعل.'}, 409);
+      if (await db.prepare('SELECT id FROM users WHERE tenant_id = ? AND LOWER(username) = ?').bind(tenantId, username).first()) {
+        return json({error: 'اسم المستخدم مستخدم بالفعل داخل هذه المؤسسة.'}, 409);
       }
       const passHash = await hashPasswordWeb(password);
       const ins = await db
