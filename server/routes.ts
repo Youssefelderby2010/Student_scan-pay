@@ -169,7 +169,7 @@ export function createApiRouter(): Router {
     res.json({
       needsInitialSetup: adminCount === 0,
       hasEnvAdminPassword: hasEnvAdminPass,
-      centerName: getSetting('center_name', 'Student Scan & Pay'),
+      centerName: getSetting('center_name', 'Scan & Pay'),
       currencyLabel: getSetting('currency_label', 'ج.م'),
       registrationOpen: getSetting('registration_open', '1') === '1',
     });
@@ -391,7 +391,7 @@ export function createApiRouter(): Router {
   router.get('/auth/me', requireAuth, (req, res) => {
     res.json({
       user: req.authUser,
-      centerName: getSetting('center_name', 'Student Scan & Pay'),
+      centerName: getSetting('center_name', 'Scan & Pay'),
       currencyLabel: getSetting('currency_label', 'ج.م'),
     });
   });
@@ -600,7 +600,7 @@ export function createApiRouter(): Router {
   // =========================================================================
   router.get('/public/registration-options', (_req, res) => {
     const registrationOpen = getSetting('registration_open', '1') === '1';
-    const centerName = getSetting('center_name', 'Student Scan & Pay');
+    const centerName = getSetting('center_name', 'Scan & Pay');
     const currencyLabel = getSetting('currency_label', 'ج.م');
 
     const teachers = db

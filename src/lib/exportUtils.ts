@@ -142,7 +142,7 @@ export async function exportStudentsListExcel(
  */
 export async function exportReceiptPdf(
   payment: PaymentRecord,
-  centerName = 'Student Scan & Pay',
+  centerName = 'Scan & Pay',
   receiptFooter = 'شكراً لتعاونكم — يحتفظ بهذا الإيصال للمراجعة.',
   currencyLabel = 'ج.م'
 ): Promise<void> {

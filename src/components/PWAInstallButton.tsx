@@ -36,7 +36,7 @@ export const PWAInstallButton: React.FC<{compact?: boolean}> = ({compact = false
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
           <div className="w-full max-w-md rounded-xl border border-slate-700/70 bg-[#0F172A] p-6 text-right shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h3 className="text-base font-bold text-white">تثبيت تطبيق Student Scan & Pay</h3>
+              <h3 className="text-base font-bold text-white">تثبيت تطبيق Scan & Pay</h3>
               <button
                 type="button"
                 onClick={() => setShowGuide(false)}

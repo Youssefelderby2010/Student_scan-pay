@@ -20,7 +20,7 @@ export async function downloadStudentQrPng(
   qrToken: string,
   studentCode: string,
   studentName: string,
-  centerName = 'Student Scan & Pay'
+  centerName = 'Scan & Pay'
 ): Promise<void> {
   const qrDataUrl = await generateQrDataUrl(qrToken, 360);
   const img = new Image();

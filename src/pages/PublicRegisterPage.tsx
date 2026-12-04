@@ -68,7 +68,7 @@ export const PublicRegisterPage: React.FC<Props> = ({onBackToLogin}) => {
   const [step, setStep] = useState<'form' | 'review' | 'done'>('form');
   const [loadingOpts, setLoadingOpts] = useState(true);
   const [registrationOpen, setRegistrationOpen] = useState(true);
-  const [centerName, setCenterName] = useState('Student Scan & Pay');
+  const [centerName, setCenterName] = useState('Scan & Pay');
   const [currencyLabel, setCurrencyLabel] = useState('ج.م');
   const [teachers, setTeachers] = useState<TeacherOpt[]>([]);
   const [groups, setGroups] = useState<GroupOpt[]>([]);

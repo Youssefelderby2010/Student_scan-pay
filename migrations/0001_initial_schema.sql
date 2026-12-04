@@ -219,7 +219,7 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 
 -- Default system settings (Egyptian Pound EGP)
-INSERT OR IGNORE INTO settings (key, value) VALUES ('center_name', 'Student Scan & Pay');
+INSERT OR IGNORE INTO settings (key, value) VALUES ('center_name', 'Scan & Pay');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('center_phone', '');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('center_address', '');
 INSERT OR IGNORE INTO settings (key, value) VALUES ('currency', 'EGP');

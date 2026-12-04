@@ -45,7 +45,7 @@ export const LoginPage: React.FC<Props> = ({
   const [adminFullName, setAdminFullName] = useState('');
   const [adminUsername, setAdminUsername] = useState('admin');
   const [adminPhone, setAdminPhone] = useState('');
-  const [setupCenterName, setSetupCenterName] = useState(centerName || 'Student Scan & Pay');
+  const [setupCenterName, setSetupCenterName] = useState(centerName || 'Scan & Pay');
   const [adminPassword, setAdminPassword] = useState('');
   const [adminConfirmPassword, setAdminConfirmPassword] = useState('');
 

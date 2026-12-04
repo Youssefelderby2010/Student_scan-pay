@@ -447,7 +447,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     if (path === '/auth/status' && method === 'GET') {
       const adminRow = await db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'admin'`).first<{c: number}>();
       const [centerName, currencyLabel, regOpen] = await Promise.all([
-        getSetting(db, 'center_name', 'Student Scan & Pay'),
+        getSetting(db, 'center_name', 'Scan & Pay'),
         getSetting(db, 'currency_label', 'ج.م'),
         getSetting(db, 'registration_open', '1'),
       ]);
@@ -819,7 +819,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     if (path === '/public/registration-options' && method === 'GET') {
       const [regOpen, centerName, currencyLabel, teachersRes, groupsRes] = await Promise.all([
         getSetting(db, 'registration_open', '1'),
-        getSetting(db, 'center_name', 'Student Scan & Pay'),
+        getSetting(db, 'center_name', 'Scan & Pay'),
         getSetting(db, 'currency_label', 'ج.م'),
         db.prepare(`SELECT id, teacher_code, full_name, subject FROM teachers WHERE status = 'active' ORDER BY full_name ASC`).all(),
         db
@@ -957,7 +957,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
     if (path === '/auth/me' && method === 'GET') {
       const [centerName, currencyLabel] = await Promise.all([
-        getSetting(db, 'center_name', 'Student Scan & Pay'),
+        getSetting(db, 'center_name', 'Scan & Pay'),
         getSetting(db, 'currency_label', 'ج.م'),
       ]);
       return json({user, centerName, currencyLabel});

@@ -21,7 +21,7 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'Student Scan & Pay',
+          name: 'Scan & Pay',
           short_name: 'Scan & Pay',
           description:
             'نظام عربي مجاني لإدارة الطلاب والحضور بالـ QR والاشتراكات الشهرية والمدفوعات.',

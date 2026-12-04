@@ -80,7 +80,7 @@ export default function App() {
   );
   const [bootLoading, setBootLoading] = useState(true);
   const [needsInitialSetup, setNeedsInitialSetup] = useState(false);
-  const [centerName, setCenterName] = useState('Student Scan & Pay');
+  const [centerName, setCenterName] = useState('Scan & Pay');
   const [currencyLabel, setCurrencyLabel] = useState('ج.م');
   const [receiptFooter, setReceiptFooter] = useState('شكراً لتعاونكم — يحتفظ بهذا الإيصال للمراجعة.');
   const [registrationOpen, setRegistrationOpen] = useState(true);
@@ -102,7 +102,9 @@ export default function App() {
     }>('/api/auth/status', {skipAuth: true})
       .then((res) => {
         setNeedsInitialSetup(res.needsInitialSetup);
-        setCenterName(res.centerName || 'Student Scan & Pay');
+        setCenterName(
+          !res.centerName || res.centerName === 'Student Scan & Pay' ? 'Scan & Pay' : res.centerName
+        );
         setCurrencyLabel(res.currencyLabel || 'ج.م');
         setRegistrationOpen(res.registrationOpen);
       })
@@ -130,7 +132,11 @@ export default function App() {
     if (!user || (user.role !== 'admin' && user.role !== 'accountant')) return;
     apiRequest<{settings: Record<string, string>}>('/api/settings')
       .then((res) => {
-        if (res.settings.center_name) setCenterName(res.settings.center_name);
+        if (res.settings.center_name) {
+          setCenterName(
+            res.settings.center_name === 'Student Scan & Pay' ? 'Scan & Pay' : res.settings.center_name
+          );
+        }
         if (res.settings.currency_label) setCurrencyLabel(res.settings.currency_label);
         if (res.settings.receipt_footer) setReceiptFooter(res.settings.receipt_footer);
         if (res.settings.registration_open) setRegistrationOpen(res.settings.registration_open === '1');
@@ -211,7 +217,7 @@ export default function App() {
         <div className="w-11 h-11 rounded-xl bg-gradient-to-br from-violet-600/25 to-sky-500/20 border border-violet-500/30 flex items-center justify-center">
           <QrCode className="w-6 h-6 text-violet-400" />
         </div>
-        <span>جاري تشغيل Student Scan & Pay...</span>
+        <span>جاري تشغيل Scan & Pay...</span>
       </div>
     );
   }
