@@ -1367,8 +1367,11 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
       await db
         .prepare(
-          `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
-           VALUES (1, 'admin', 'طلب تجديد اشتراك مؤسسة', ?, 'subscription_renewal', 'tenant', ?)`
+          `INSERT INTO notifications (tenant_id, recipient_role, recipient_user_id, title, message, type, related_entity, related_id)
+           SELECT u.tenant_id, 'admin', pa.user_id, 'طلب تجديد اشتراك مؤسسة', ?, 'subscription_renewal', 'tenant', ?
+           FROM platform_admins pa
+           JOIN users u ON u.id = pa.user_id
+           WHERE pa.is_active = 1`
         )
         .bind(
           `قدّمت مؤسسة "${user.tenant_name}" طلب تجديد لمدة ${periodMonths} شهر بمبلغ ${amount} ${subscription.currency}.`,
