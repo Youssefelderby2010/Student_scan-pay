@@ -25,6 +25,7 @@ export interface D1Database {
 export interface Env {
   DB: D1Database;
   ADMIN_INITIAL_PASSWORD?: string;
+  ADMIN_RECOVERY_KEY?: string;
 }
 
 export interface CFContext {
@@ -102,6 +103,37 @@ async function verifyPasswordWeb(password: string, stored: string): Promise<bool
     diff |= actualHex.charCodeAt(i) ^ expectedHex.charCodeAt(i);
   }
   return diff === 0;
+}
+
+async function verifySecretConstantTime(input: string, expected: string): Promise<boolean> {
+  if (!input || !expected) return false;
+  const [a, b] = await Promise.all([sha256Hex(input), sha256Hex(expected)]);
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function countRecentAuditAttempts(
+  db: D1Database,
+  actions: string[],
+  ipAddress: string,
+  windowMinutes: number
+): Promise<number> {
+  const safeIp = ipAddress || 'unknown';
+  const placeholders = actions.map(() => '?').join(', ');
+  const row = await db
+    .prepare(
+      `SELECT COUNT(*) as c FROM audit_logs
+       WHERE action IN (${placeholders})
+         AND ip_address = ?
+         AND created_at >= datetime('now', '-' || ? || ' minutes')`
+    )
+    .bind(...actions, safeIp, windowMinutes)
+    .first<{c: number}>();
+  return Number(row?.c || 0);
 }
 
 function randomHex(lenBytes: number): string {
@@ -576,6 +608,208 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           student_id: matchedRow.student_id,
           status: matchedRow.status,
         },
+      });
+    }
+
+    // Public Password Reset Request (Students & Staff — zero enumeration, rate limited)
+    if (path === '/auth/request-password-reset' && method === 'POST') {
+      const safeIp = ip || 'unknown';
+      const recentAttempts = await countRecentAuditAttempts(
+        db,
+        ['PASSWORD_RESET_REQUESTED', 'PASSWORD_RESET_REQUEST_IGNORED'],
+        safeIp,
+        15
+      );
+      if (recentAttempts >= 5) {
+        return json(
+          {error: 'تم تجاوز الحد المسموح من طلبات الاستعادة. يرجى الانتظار 15 دقيقة والمحاولة مرة أخرى.'},
+          429
+        );
+      }
+
+      const body = await readJsonBody(request);
+      const accountType = body.account_type === 'staff' ? 'staff' : 'student';
+      const identifierRaw = cleanText(body.identifier, 120);
+      const note = cleanText(body.note || '', 200);
+
+      if (identifierRaw.length < 2) {
+        return json({error: 'يرجى إدخال كود الطالب أو اسم المستخدم.'}, 400);
+      }
+
+      const normalized = convertArabicDigits(identifierRaw).trim();
+      const genericResponse = {
+        success: true,
+        message:
+          'تم استلام طلبك. إذا كانت البيانات مطابقة لحساب نشط، فستقوم إدارة المركز بمراجعته وإعادة تعيين كلمة المرور وإبلاغك.',
+      };
+
+      if (accountType === 'student') {
+        const upperCode = normalized.toUpperCase();
+        const phone = normalizePhone(normalized);
+        const studentRow = await db
+          .prepare(
+            `SELECT s.id as student_id, s.student_code, s.full_name, u.id as user_id
+             FROM students s
+             JOIN users u ON u.student_id = s.id AND u.role = 'student'
+             WHERE s.status = 'approved' AND u.status = 'active'
+               AND (UPPER(s.student_code) = ? OR (s.phone != '' AND s.phone = ?))
+             LIMIT 1`
+          )
+          .bind(upperCode, phone || '__no_phone__')
+          .first<{student_id: number; student_code: string; full_name: string; user_id: number}>();
+
+        if (studentRow) {
+          const notifMsg = note
+            ? `الطالب ${studentRow.full_name} (${studentRow.student_code}) طلب إعادة تعيين كلمة المرور. ملاحظة: ${note}`
+            : `الطالب ${studentRow.full_name} (${studentRow.student_code}) طلب إعادة تعيين كلمة المرور.`;
+          await db
+            .prepare(
+              `INSERT INTO notifications (recipient_role, title, message, type, related_entity, related_id)
+               VALUES ('admin', 'طلب إعادة تعيين كلمة مرور طالب', ?, 'password_reset', 'student', ?)`
+            )
+            .bind(notifMsg, studentRow.student_id)
+            .run();
+          await writeAuditLog(db, {
+            userId: null,
+            action: 'PASSWORD_RESET_REQUESTED',
+            entityType: 'student',
+            entityId: studentRow.student_id,
+            details: {accountType: 'student', studentCode: studentRow.student_code},
+            ipAddress: safeIp,
+          });
+        } else {
+          await writeAuditLog(db, {
+            userId: null,
+            action: 'PASSWORD_RESET_REQUEST_IGNORED',
+            entityType: 'auth',
+            entityId: '',
+            details: {accountType: 'student'},
+            ipAddress: safeIp,
+          });
+        }
+        return json(genericResponse);
+      }
+
+      // Staff / Teacher reset request (never allow admin accounts here)
+      const lowerUsername = normalized.toLowerCase();
+      const staffRow = await db
+        .prepare(
+          `SELECT id, username, full_name, role
+           FROM users
+           WHERE LOWER(username) = ?
+             AND role IN ('teacher', 'accountant', 'attendance_operator')
+             AND status = 'active'
+           LIMIT 1`
+        )
+        .bind(lowerUsername)
+        .first<{id: number; username: string; full_name: string; role: string}>();
+
+      if (staffRow) {
+        const notifMsg = note
+          ? `المستخدم ${staffRow.full_name} (${staffRow.username}) طلب إعادة تعيين كلمة المرور. ملاحظة: ${note}`
+          : `المستخدم ${staffRow.full_name} (${staffRow.username}) طلب إعادة تعيين كلمة المرور.`;
+        await db
+          .prepare(
+            `INSERT INTO notifications (recipient_role, title, message, type, related_entity, related_id)
+             VALUES ('admin', 'طلب إعادة تعيين كلمة مرور موظف/معلم', ?, 'password_reset', 'user', ?)`
+          )
+          .bind(notifMsg, staffRow.id)
+          .run();
+        await writeAuditLog(db, {
+          userId: null,
+          action: 'PASSWORD_RESET_REQUESTED',
+          entityType: 'user',
+          entityId: staffRow.id,
+          details: {accountType: 'staff', username: staffRow.username, role: staffRow.role},
+          ipAddress: safeIp,
+        });
+      } else {
+        await writeAuditLog(db, {
+          userId: null,
+          action: 'PASSWORD_RESET_REQUEST_IGNORED',
+          entityType: 'auth',
+          entityId: '',
+          details: {accountType: 'staff'},
+          ipAddress: safeIp,
+        });
+      }
+      return json(genericResponse);
+    }
+
+    // Emergency Admin Recovery (Requires Cloudflare Secret ADMIN_RECOVERY_KEY)
+    if (path === '/auth/admin-recovery' && method === 'POST') {
+      const safeIp = ip || 'unknown';
+      const failedAttempts = await countRecentAuditAttempts(db, ['ADMIN_RECOVERY_FAILED'], safeIp, 15);
+      if (failedAttempts >= 5) {
+        return json(
+          {error: 'تم حظر محاولات استرداد المدير مؤقتاً بسبب تكرار المحاولات الفاشلة. يرجى الانتظار 15 دقيقة.'},
+          429
+        );
+      }
+
+      const configuredKey = (env.ADMIN_RECOVERY_KEY || '').trim();
+      if (!configuredKey || configuredKey.length < 16) {
+        return json(
+          {
+            error:
+              'آلية استرداد المدير غير مفعلة على الخادم. يرجى ضبط متغير البيئة السري ADMIN_RECOVERY_KEY (بطول 16 حرفاً على الأقل) في إعدادات Cloudflare.',
+          },
+          503
+        );
+      }
+
+      const body = await readJsonBody(request);
+      const username = cleanText(body.username, 80).toLowerCase();
+      const recoveryKey = typeof body.recovery_key === 'string' ? body.recovery_key.trim() : '';
+      const newPassword = typeof body.new_password === 'string' ? body.new_password : '';
+
+      if (!username || !recoveryKey) {
+        return json({error: 'يرجى إدخال اسم مستخدم المدير ومفتاح الاسترداد السري.'}, 400);
+      }
+      if (newPassword.length < 8) {
+        return json({error: 'يجب أن لا تقل كلمة مرور المدير الجديدة عن 8 أحرف.'}, 400);
+      }
+
+      const [keyValid, adminUser] = await Promise.all([
+        verifySecretConstantTime(recoveryKey, configuredKey),
+        db
+          .prepare(`SELECT id, username, status FROM users WHERE LOWER(username) = ? AND role = 'admin' LIMIT 1`)
+          .bind(username)
+          .first<{id: number; username: string; status: string}>(),
+      ]);
+
+      if (!keyValid || !adminUser || adminUser.status !== 'active') {
+        await writeAuditLog(db, {
+          userId: null,
+          action: 'ADMIN_RECOVERY_FAILED',
+          entityType: 'auth',
+          entityId: '',
+          details: {reason: keyValid ? 'invalid_admin_account' : 'invalid_recovery_key'},
+          ipAddress: safeIp,
+        });
+        return json({error: 'تعذر التحقق من بيانات استرداد المدير.'}, 403);
+      }
+
+      const passHash = await hashPasswordWeb(newPassword);
+      await db.batch([
+        db
+          .prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`)
+          .bind(passHash, adminUser.id),
+        db.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(adminUser.id),
+      ]);
+
+      await writeAuditLog(db, {
+        userId: adminUser.id,
+        action: 'ADMIN_PASSWORD_RECOVERED',
+        entityType: 'user',
+        entityId: adminUser.id,
+        details: {username: adminUser.username, sessionsInvalidated: true},
+        ipAddress: safeIp,
+      });
+
+      return json({
+        success: true,
+        message: 'تم إعادة تعيين كلمة مرور المدير بنجاح وإنهاء جميع الجلسات السابقة. يمكنك الآن تسجيل الدخول بكلمة المرور الجديدة.',
       });
     }
 
@@ -1319,11 +1553,17 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           .prepare(`UPDATE users SET full_name = ?, phone = ?, updated_at = datetime('now') WHERE student_id = ? AND role = 'student'`)
           .bind(fullName, phone, studentId),
       ];
+      if (newPassword.length > 0 && newPassword.length < 6) {
+        return json({error: 'كلمة المرور الجديدة يجب أن لا تقل عن 6 أحرف.'}, 400);
+      }
+      let passwordResetDone = false;
       if (newPassword.length >= 6) {
         const passHash = await hashPasswordWeb(newPassword);
         stmts.push(
-          db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE student_id = ? AND role = 'student'`).bind(passHash, studentId)
+          db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE student_id = ? AND role = 'student'`).bind(passHash, studentId),
+          db.prepare(`DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE student_id = ? AND role = 'student')`).bind(studentId)
         );
+        passwordResetDone = true;
       }
       if (Array.isArray(body.group_ids)) {
         const desiredIds = new Set<number>(body.group_ids.map(Number).filter((n) => Number.isInteger(n) && n > 0));
@@ -1344,13 +1584,79 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       await db.batch(stmts);
       await writeAuditLog(db, {
         userId: user.id,
-        action: 'UPDATE_STUDENT',
+        action: passwordResetDone ? 'ADMIN_RESET_STUDENT_PASSWORD' : 'UPDATE_STUDENT',
         entityType: 'student',
         entityId: studentId,
-        details: {fullName, phone},
+        details: {fullName, phone, passwordReset: passwordResetDone, sessionsInvalidated: passwordResetDone},
         ipAddress: ip,
       });
-      return json({success: true, message: 'تم تحديث بيانات الطالب بنجاح.'});
+      return json({
+        success: true,
+        message: passwordResetDone
+          ? 'تم تحديث بيانات الطالب وإعادة تعيين كلمة المرور وإنهاء جلساته السابقة.'
+          : 'تم تحديث بيانات الطالب بنجاح.',
+      });
+    }
+
+    if ((m = path.match(/^\/students\/(\d+)\/reset-password$/)) && method === 'POST') {
+      if (!hasRole(user, ['admin'])) return json({error: 'غير مصرح.'}, 403);
+      const studentId = Number(m[1]);
+      const body = await readJsonBody(request);
+      const newPassword = typeof body.new_password === 'string' ? body.new_password.trim() : '';
+      if (newPassword.length < 6) {
+        return json({error: 'كلمة المرور الجديدة يجب أن لا تقل عن 6 أحرف.'}, 400);
+      }
+
+      const student = await db
+        .prepare('SELECT id, student_code, full_name, phone, status FROM students WHERE id = ?')
+        .bind(studentId)
+        .first<{id: number; student_code: string; full_name: string; phone: string; status: string}>();
+      if (!student) return json({error: 'الطالب غير موجود.'}, 404);
+      if (student.status === 'rejected' || student.status === 'archived') {
+        return json({error: 'لا يمكن إعادة تعيين كلمة مرور لطالب مرفوض أو مؤرشف.'}, 400);
+      }
+
+      const passHash = await hashPasswordWeb(newPassword);
+      const linkedUser = await db
+        .prepare(`SELECT id FROM users WHERE student_id = ? AND role = 'student' LIMIT 1`)
+        .bind(studentId)
+        .first<{id: number}>();
+
+      let targetUserId: number;
+      if (linkedUser) {
+        targetUserId = linkedUser.id;
+        await db.batch([
+          db
+            .prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`)
+            .bind(passHash, targetUserId),
+          db.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(targetUserId),
+        ]);
+      } else if (student.status === 'approved') {
+        const ins = await db
+          .prepare(
+            `INSERT INTO users (username, full_name, phone, password_hash, role, student_id, status)
+             VALUES (?, ?, ?, ?, 'student', ?, 'active')`
+          )
+          .bind(student.student_code.toLowerCase(), student.full_name, student.phone, passHash, student.id)
+          .run();
+        targetUserId = Number(ins.meta.last_row_id);
+      } else {
+        return json({error: 'حساب الطالب ما زال قيد المراجعة ولم يُعتمد بعد.'}, 400);
+      }
+
+      await writeAuditLog(db, {
+        userId: user.id,
+        action: 'ADMIN_RESET_STUDENT_PASSWORD',
+        entityType: 'student',
+        entityId: studentId,
+        details: {studentCode: student.student_code, studentUserId: targetUserId, sessionsInvalidated: true},
+        ipAddress: ip,
+      });
+
+      return json({
+        success: true,
+        message: `تم إعادة تعيين كلمة مرور الطالب (${student.student_code}) بنجاح وإنهاء جلساته السابقة.`,
+      });
     }
 
     if ((m = path.match(/^\/students\/(\d+)\/archive$/)) && method === 'POST') {
@@ -2625,26 +2931,105 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     if ((m = path.match(/^\/users\/(\d+)$/)) && method === 'PUT') {
       if (!hasRole(user, ['admin'])) return json({error: 'غير مصرح.'}, 403);
       const userId = Number(m[1]);
+      const targetUser = await db
+        .prepare(`SELECT id, username, full_name, role, status FROM users WHERE id = ? AND role != 'student' LIMIT 1`)
+        .bind(userId)
+        .first<{id: number; username: string; full_name: string; role: string; status: string}>();
+      if (!targetUser) return json({error: 'المستخدم غير موجود.'}, 404);
+
       const body = await readJsonBody(request);
-      const status = body.status === 'inactive' ? 'inactive' : 'active';
+      const status =
+        body.status === 'inactive'
+          ? 'inactive'
+          : body.status === 'active'
+            ? 'active'
+            : targetUser.status;
       const newPassword = typeof body.new_password === 'string' ? body.new_password.trim() : '';
+
       if (userId === user.id && status === 'inactive') {
         return json({error: 'لا يمكنك تعطيل حساب المدير الحالي.'}, 400);
       }
-      await db.prepare(`UPDATE users SET status = ?, updated_at = datetime('now') WHERE id = ?`).bind(status, userId).run();
-      if (newPassword.length >= 6) {
-        const passHash = await hashPasswordWeb(newPassword);
-        await db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).bind(passHash, userId).run();
+      if (newPassword.length > 0 && newPassword.length < 6) {
+        return json({error: 'كلمة المرور الجديدة يجب أن لا تقل عن 6 أحرف.'}, 400);
       }
+
+      const stmts: D1PreparedStatement[] = [
+        db.prepare(`UPDATE users SET status = ?, updated_at = datetime('now') WHERE id = ?`).bind(status, userId),
+      ];
+      const passwordResetDone = newPassword.length >= 6;
+      if (passwordResetDone) {
+        const passHash = await hashPasswordWeb(newPassword);
+        stmts.push(
+          db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).bind(passHash, userId),
+          db.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(userId)
+        );
+      } else if (status === 'inactive') {
+        stmts.push(db.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(userId));
+      }
+      await db.batch(stmts);
+
       await writeAuditLog(db, {
         userId: user.id,
-        action: 'UPDATE_STAFF_USER',
+        action: passwordResetDone ? 'ADMIN_RESET_USER_PASSWORD' : 'UPDATE_STAFF_USER',
         entityType: 'user',
         entityId: userId,
-        details: {status, passwordReset: newPassword.length >= 6},
+        details: {
+          targetUsername: targetUser.username,
+          targetRole: targetUser.role,
+          status,
+          passwordReset: passwordResetDone,
+          sessionsInvalidated: passwordResetDone || status === 'inactive',
+        },
         ipAddress: ip,
       });
-      return json({success: true, message: 'تم تحديث حالة المستخدم.'});
+      return json({
+        success: true,
+        selfReset: passwordResetDone && userId === user.id,
+        message: passwordResetDone
+          ? `تم إعادة تعيين كلمة مرور ${targetUser.full_name} بنجاح وإنهاء جميع جلساته السابقة.`
+          : 'تم تحديث حالة المستخدم.',
+      });
+    }
+
+    if ((m = path.match(/^\/users\/(\d+)\/reset-password$/)) && method === 'POST') {
+      if (!hasRole(user, ['admin'])) return json({error: 'غير مصرح.'}, 403);
+      const userId = Number(m[1]);
+      const body = await readJsonBody(request);
+      const newPassword = typeof body.new_password === 'string' ? body.new_password.trim() : '';
+      if (newPassword.length < 6) {
+        return json({error: 'كلمة المرور الجديدة يجب أن لا تقل عن 6 أحرف.'}, 400);
+      }
+
+      const targetUser = await db
+        .prepare(`SELECT id, username, full_name, role, status FROM users WHERE id = ? AND role != 'student' LIMIT 1`)
+        .bind(userId)
+        .first<{id: number; username: string; full_name: string; role: string; status: string}>();
+      if (!targetUser) return json({error: 'المستخدم غير موجود.'}, 404);
+
+      const passHash = await hashPasswordWeb(newPassword);
+      await db.batch([
+        db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).bind(passHash, userId),
+        db.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(userId),
+      ]);
+
+      await writeAuditLog(db, {
+        userId: user.id,
+        action: 'ADMIN_RESET_USER_PASSWORD',
+        entityType: 'user',
+        entityId: userId,
+        details: {
+          targetUsername: targetUser.username,
+          targetRole: targetUser.role,
+          sessionsInvalidated: true,
+        },
+        ipAddress: ip,
+      });
+
+      return json({
+        success: true,
+        selfReset: userId === user.id,
+        message: `تم إعادة تعيين كلمة مرور ${targetUser.full_name} بنجاح وإنهاء جميع جلساته السابقة.`,
+      });
     }
 
     if (path === '/audit-logs' && method === 'GET') {

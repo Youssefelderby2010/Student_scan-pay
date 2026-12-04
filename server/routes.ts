@@ -6,6 +6,7 @@ import {
   hashPassword,
   hashSessionToken,
   verifyPassword,
+  verifySecretConstantTime,
 } from './crypto.ts';
 import {
   createNotification,
@@ -56,6 +57,20 @@ function getClientIp(req: Request): string {
   const forwarded = req.headers['x-forwarded-for'];
   if (typeof forwarded === 'string') return forwarded.split(',')[0].trim();
   return req.socket?.remoteAddress || '';
+}
+
+function countRecentAuditAttempts(actions: string[], ipAddress: string, windowMinutes: number): number {
+  const safeIp = ipAddress || 'unknown';
+  const placeholders = actions.map(() => '?').join(', ');
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) as c FROM audit_logs
+       WHERE action IN (${placeholders})
+         AND ip_address = ?
+         AND created_at >= datetime('now', '-' || ? || ' minutes')`
+    )
+    .get(...actions, safeIp, windowMinutes) as {c: number} | undefined;
+  return Number(row?.c || 0);
 }
 
 function createUserSession(userId: number): string {
@@ -378,6 +393,205 @@ export function createApiRouter(): Router {
       user: req.authUser,
       centerName: getSetting('center_name', 'Student Scan & Pay'),
       currencyLabel: getSetting('currency_label', 'ج.م'),
+    });
+  });
+
+  // Public Password Reset Request (Students & Staff — zero enumeration, rate limited)
+  router.post('/auth/request-password-reset', (req, res) => {
+    const safeIp = getClientIp(req) || 'unknown';
+    const recentAttempts = countRecentAuditAttempts(
+      ['PASSWORD_RESET_REQUESTED', 'PASSWORD_RESET_REQUEST_IGNORED'],
+      safeIp,
+      15
+    );
+    if (recentAttempts >= 5) {
+      res.status(429).json({
+        error: 'تم تجاوز الحد المسموح من طلبات الاستعادة. يرجى الانتظار 15 دقيقة والمحاولة مرة أخرى.',
+      });
+      return;
+    }
+
+    const accountType = req.body?.account_type === 'staff' ? 'staff' : 'student';
+    const identifierRaw = cleanText(req.body?.identifier, 120);
+    const note = cleanText(req.body?.note || '', 200);
+
+    if (identifierRaw.length < 2) {
+      res.status(400).json({error: 'يرجى إدخال كود الطالب أو اسم المستخدم.'});
+      return;
+    }
+
+    const normalized = identifierRaw.replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d))).trim();
+    const genericResponse = {
+      success: true,
+      message:
+        'تم استلام طلبك. إذا كانت البيانات مطابقة لحساب نشط، فستقوم إدارة المركز بمراجعته وإعادة تعيين كلمة المرور وإبلاغك.',
+    };
+
+    if (accountType === 'student') {
+      const upperCode = normalized.toUpperCase();
+      const phone = normalizePhone(normalized);
+      const studentRow = db
+        .prepare(
+          `SELECT s.id as student_id, s.student_code, s.full_name, u.id as user_id
+           FROM students s
+           JOIN users u ON u.student_id = s.id AND u.role = 'student'
+           WHERE s.status = 'approved' AND u.status = 'active'
+             AND (UPPER(s.student_code) = ? OR (s.phone != '' AND s.phone = ?))
+           LIMIT 1`
+        )
+        .get(upperCode, phone || '__no_phone__') as
+        | {student_id: number; student_code: string; full_name: string; user_id: number}
+        | undefined;
+
+      if (studentRow) {
+        const notifMsg = note
+          ? `الطالب ${studentRow.full_name} (${studentRow.student_code}) طلب إعادة تعيين كلمة المرور. ملاحظة: ${note}`
+          : `الطالب ${studentRow.full_name} (${studentRow.student_code}) طلب إعادة تعيين كلمة المرور.`;
+        createNotification({
+          recipientRole: 'admin',
+          title: 'طلب إعادة تعيين كلمة مرور طالب',
+          message: notifMsg,
+          type: 'password_reset',
+          relatedEntity: 'student',
+          relatedId: studentRow.student_id,
+        });
+        writeAuditLog({
+          userId: null,
+          action: 'PASSWORD_RESET_REQUESTED',
+          entityType: 'student',
+          entityId: studentRow.student_id,
+          details: {accountType: 'student', studentCode: studentRow.student_code},
+          ipAddress: safeIp,
+        });
+      } else {
+        writeAuditLog({
+          userId: null,
+          action: 'PASSWORD_RESET_REQUEST_IGNORED',
+          entityType: 'auth',
+          entityId: '',
+          details: {accountType: 'student'},
+          ipAddress: safeIp,
+        });
+      }
+      res.json(genericResponse);
+      return;
+    }
+
+    const lowerUsername = normalized.toLowerCase();
+    const staffRow = db
+      .prepare(
+        `SELECT id, username, full_name, role
+         FROM users
+         WHERE LOWER(username) = ?
+           AND role IN ('teacher', 'accountant', 'attendance_operator')
+           AND status = 'active'
+         LIMIT 1`
+      )
+      .get(lowerUsername) as {id: number; username: string; full_name: string; role: string} | undefined;
+
+    if (staffRow) {
+      const notifMsg = note
+        ? `المستخدم ${staffRow.full_name} (${staffRow.username}) طلب إعادة تعيين كلمة المرور. ملاحظة: ${note}`
+        : `المستخدم ${staffRow.full_name} (${staffRow.username}) طلب إعادة تعيين كلمة المرور.`;
+      createNotification({
+        recipientRole: 'admin',
+        title: 'طلب إعادة تعيين كلمة مرور موظف/معلم',
+        message: notifMsg,
+        type: 'password_reset',
+        relatedEntity: 'user',
+        relatedId: staffRow.id,
+      });
+      writeAuditLog({
+        userId: null,
+        action: 'PASSWORD_RESET_REQUESTED',
+        entityType: 'user',
+        entityId: staffRow.id,
+        details: {accountType: 'staff', username: staffRow.username, role: staffRow.role},
+        ipAddress: safeIp,
+      });
+    } else {
+      writeAuditLog({
+        userId: null,
+        action: 'PASSWORD_RESET_REQUEST_IGNORED',
+        entityType: 'auth',
+        entityId: '',
+        details: {accountType: 'staff'},
+        ipAddress: safeIp,
+      });
+    }
+    res.json(genericResponse);
+  });
+
+  // Emergency Admin Recovery (Requires Server Secret ADMIN_RECOVERY_KEY)
+  router.post('/auth/admin-recovery', (req, res) => {
+    const safeIp = getClientIp(req) || 'unknown';
+    const failedAttempts = countRecentAuditAttempts(['ADMIN_RECOVERY_FAILED'], safeIp, 15);
+    if (failedAttempts >= 5) {
+      res.status(429).json({
+        error: 'تم حظر محاولات استرداد المدير مؤقتاً بسبب تكرار المحاولات الفاشلة. يرجى الانتظار 15 دقيقة.',
+      });
+      return;
+    }
+
+    const configuredKey = (process.env.ADMIN_RECOVERY_KEY || '').trim();
+    if (!configuredKey || configuredKey.length < 16) {
+      res.status(503).json({
+        error:
+          'آلية استرداد المدير غير مفعلة على الخادم. يرجى ضبط متغير البيئة السري ADMIN_RECOVERY_KEY (بطول 16 حرفاً على الأقل) في إعدادات الخادم.',
+      });
+      return;
+    }
+
+    const username = cleanText(req.body?.username, 80).toLowerCase();
+    const recoveryKey = typeof req.body?.recovery_key === 'string' ? req.body.recovery_key.trim() : '';
+    const newPassword = typeof req.body?.new_password === 'string' ? req.body.new_password : '';
+
+    if (!username || !recoveryKey) {
+      res.status(400).json({error: 'يرجى إدخال اسم مستخدم المدير ومفتاح الاسترداد السري.'});
+      return;
+    }
+    if (newPassword.length < 8) {
+      res.status(400).json({error: 'يجب أن لا تقل كلمة مرور المدير الجديدة عن 8 أحرف.'});
+      return;
+    }
+
+    const keyValid = verifySecretConstantTime(recoveryKey, configuredKey);
+    const adminUser = db
+      .prepare(`SELECT id, username, status FROM users WHERE LOWER(username) = ? AND role = 'admin' LIMIT 1`)
+      .get(username) as {id: number; username: string; status: string} | undefined;
+
+    if (!keyValid || !adminUser || adminUser.status !== 'active') {
+      writeAuditLog({
+        userId: null,
+        action: 'ADMIN_RECOVERY_FAILED',
+        entityType: 'auth',
+        entityId: '',
+        details: {reason: keyValid ? 'invalid_admin_account' : 'invalid_recovery_key'},
+        ipAddress: safeIp,
+      });
+      res.status(403).json({error: 'تعذر التحقق من بيانات استرداد المدير.'});
+      return;
+    }
+
+    db.transaction(() => {
+      db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).run(
+        hashPassword(newPassword),
+        adminUser.id
+      );
+      db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(adminUser.id);
+      writeAuditLog({
+        userId: adminUser.id,
+        action: 'ADMIN_PASSWORD_RECOVERED',
+        entityType: 'user',
+        entityId: adminUser.id,
+        details: {username: adminUser.username, sessionsInvalidated: true},
+        ipAddress: safeIp,
+      });
+    })();
+
+    res.json({
+      success: true,
+      message: 'تم إعادة تعيين كلمة مرور المدير بنجاح وإنهاء جميع الجلسات السابقة. يمكنك الآن تسجيل الدخول بكلمة المرور الجديدة.',
     });
   });
 
@@ -1335,6 +1549,12 @@ export function createApiRouter(): Router {
       return;
     }
 
+    if (newPassword.length > 0 && newPassword.length < 6) {
+      res.status(400).json({error: 'كلمة المرور الجديدة يجب أن لا تقل عن 6 أحرف.'});
+      return;
+    }
+
+    const passwordResetDone = newPassword.length >= 6;
     db.transaction(() => {
       db.prepare(
         `UPDATE students
@@ -1361,11 +1581,14 @@ export function createApiRouter(): Router {
          WHERE student_id = ? AND role = 'student'`
       ).run(fullName, phone, studentId);
 
-      if (newPassword.length >= 6) {
+      if (passwordResetDone) {
         db.prepare(
           `UPDATE users SET password_hash = ?, updated_at = datetime('now')
            WHERE student_id = ? AND role = 'student'`
         ).run(hashPassword(newPassword), studentId);
+        db.prepare(
+          `DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE student_id = ? AND role = 'student')`
+        ).run(studentId);
       }
 
       if (Array.isArray(req.body?.group_ids)) {
@@ -1394,15 +1617,83 @@ export function createApiRouter(): Router {
 
       writeAuditLog({
         userId: req.authUser!.id,
-        action: 'UPDATE_STUDENT',
+        action: passwordResetDone ? 'ADMIN_RESET_STUDENT_PASSWORD' : 'UPDATE_STUDENT',
         entityType: 'student',
         entityId: studentId,
-        details: {fullName, phone},
+        details: {fullName, phone, passwordReset: passwordResetDone, sessionsInvalidated: passwordResetDone},
         ipAddress: getClientIp(req),
       });
     })();
 
-    res.json({success: true, message: 'تم تحديث بيانات الطالب بنجاح.'});
+    res.json({
+      success: true,
+      message: passwordResetDone
+        ? 'تم تحديث بيانات الطالب وإعادة تعيين كلمة المرور وإنهاء جلساته السابقة.'
+        : 'تم تحديث بيانات الطالب بنجاح.',
+    });
+  });
+
+  router.post('/students/:id/reset-password', requireAuth, requireRoles('admin'), (req, res) => {
+    const studentId = Number(req.params.id);
+    const newPassword = typeof req.body?.new_password === 'string' ? req.body.new_password.trim() : '';
+    if (newPassword.length < 6) {
+      res.status(400).json({error: 'كلمة المرور الجديدة يجب أن لا تقل عن 6 أحرف.'});
+      return;
+    }
+
+    const student = db
+      .prepare('SELECT id, student_code, full_name, phone, status FROM students WHERE id = ?')
+      .get(studentId) as {id: number; student_code: string; full_name: string; phone: string; status: string} | undefined;
+    if (!student) {
+      res.status(404).json({error: 'الطالب غير موجود.'});
+      return;
+    }
+    if (student.status === 'rejected' || student.status === 'archived') {
+      res.status(400).json({error: 'لا يمكن إعادة تعيين كلمة مرور لطالب مرفوض أو مؤرشف.'});
+      return;
+    }
+
+    const passHash = hashPassword(newPassword);
+    const linkedUser = db
+      .prepare(`SELECT id FROM users WHERE student_id = ? AND role = 'student' LIMIT 1`)
+      .get(studentId) as {id: number} | undefined;
+
+    if (!linkedUser && student.status !== 'approved') {
+      res.status(400).json({error: 'حساب الطالب ما زال قيد المراجعة ولم يُعتمد بعد.'});
+      return;
+    }
+
+    let targetUserId = linkedUser?.id ?? 0;
+    db.transaction(() => {
+      if (linkedUser) {
+        db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).run(
+          passHash,
+          linkedUser.id
+        );
+        db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(linkedUser.id);
+      } else {
+        const ins = db
+          .prepare(
+            `INSERT INTO users (username, full_name, phone, password_hash, role, student_id, status)
+             VALUES (?, ?, ?, ?, 'student', ?, 'active')`
+          )
+          .run(student.student_code.toLowerCase(), student.full_name, student.phone, passHash, student.id);
+        targetUserId = Number(ins.lastInsertRowid);
+      }
+      writeAuditLog({
+        userId: req.authUser!.id,
+        action: 'ADMIN_RESET_STUDENT_PASSWORD',
+        entityType: 'student',
+        entityId: studentId,
+        details: {studentCode: student.student_code, studentUserId: targetUserId, sessionsInvalidated: true},
+        ipAddress: getClientIp(req),
+      });
+    })();
+
+    res.json({
+      success: true,
+      message: `تم إعادة تعيين كلمة مرور الطالب (${student.student_code}) بنجاح وإنهاء جلساته السابقة.`,
+    });
   });
 
   router.post('/students/:id/archive', requireAuth, requireRoles('admin'), (req, res) => {
@@ -3169,32 +3460,110 @@ export function createApiRouter(): Router {
 
   router.put('/users/:id', requireAuth, requireRoles('admin'), (req, res) => {
     const userId = Number(req.params.id);
-    const status = req.body?.status === 'inactive' ? 'inactive' : 'active';
+    const targetUser = db
+      .prepare(`SELECT id, username, full_name, role, status FROM users WHERE id = ? AND role != 'student' LIMIT 1`)
+      .get(userId) as {id: number; username: string; full_name: string; role: string; status: string} | undefined;
+    if (!targetUser) {
+      res.status(404).json({error: 'المستخدم غير موجود.'});
+      return;
+    }
+
+    const status =
+      req.body?.status === 'inactive'
+        ? 'inactive'
+        : req.body?.status === 'active'
+          ? 'active'
+          : targetUser.status;
     const newPassword = typeof req.body?.new_password === 'string' ? req.body.new_password.trim() : '';
 
     if (userId === req.authUser!.id && status === 'inactive') {
       res.status(400).json({error: 'لا يمكنك تعطيل حساب المدير الحالي.'});
       return;
     }
+    if (newPassword.length > 0 && newPassword.length < 6) {
+      res.status(400).json({error: 'كلمة المرور الجديدة يجب أن لا تقل عن 6 أحرف.'});
+      return;
+    }
 
-    db.prepare(`UPDATE users SET status = ?, updated_at = datetime('now') WHERE id = ?`).run(status, userId);
-    if (newPassword.length >= 6) {
+    const passwordResetDone = newPassword.length >= 6;
+    db.transaction(() => {
+      db.prepare(`UPDATE users SET status = ?, updated_at = datetime('now') WHERE id = ?`).run(status, userId);
+      if (passwordResetDone) {
+        db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).run(
+          hashPassword(newPassword),
+          userId
+        );
+        db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(userId);
+      } else if (status === 'inactive') {
+        db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(userId);
+      }
+
+      writeAuditLog({
+        userId: req.authUser!.id,
+        action: passwordResetDone ? 'ADMIN_RESET_USER_PASSWORD' : 'UPDATE_STAFF_USER',
+        entityType: 'user',
+        entityId: userId,
+        details: {
+          targetUsername: targetUser.username,
+          targetRole: targetUser.role,
+          status,
+          passwordReset: passwordResetDone,
+          sessionsInvalidated: passwordResetDone || status === 'inactive',
+        },
+        ipAddress: getClientIp(req),
+      });
+    })();
+
+    res.json({
+      success: true,
+      selfReset: passwordResetDone && userId === req.authUser!.id,
+      message: passwordResetDone
+        ? `تم إعادة تعيين كلمة مرور ${targetUser.full_name} بنجاح وإنهاء جميع جلساته السابقة.`
+        : 'تم تحديث حالة المستخدم.',
+    });
+  });
+
+  router.post('/users/:id/reset-password', requireAuth, requireRoles('admin'), (req, res) => {
+    const userId = Number(req.params.id);
+    const newPassword = typeof req.body?.new_password === 'string' ? req.body.new_password.trim() : '';
+    if (newPassword.length < 6) {
+      res.status(400).json({error: 'كلمة المرور الجديدة يجب أن لا تقل عن 6 أحرف.'});
+      return;
+    }
+
+    const targetUser = db
+      .prepare(`SELECT id, username, full_name, role, status FROM users WHERE id = ? AND role != 'student' LIMIT 1`)
+      .get(userId) as {id: number; username: string; full_name: string; role: string; status: string} | undefined;
+    if (!targetUser) {
+      res.status(404).json({error: 'المستخدم غير موجود.'});
+      return;
+    }
+
+    db.transaction(() => {
       db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).run(
         hashPassword(newPassword),
         userId
       );
-    }
+      db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(userId);
+      writeAuditLog({
+        userId: req.authUser!.id,
+        action: 'ADMIN_RESET_USER_PASSWORD',
+        entityType: 'user',
+        entityId: userId,
+        details: {
+          targetUsername: targetUser.username,
+          targetRole: targetUser.role,
+          sessionsInvalidated: true,
+        },
+        ipAddress: getClientIp(req),
+      });
+    })();
 
-    writeAuditLog({
-      userId: req.authUser!.id,
-      action: 'UPDATE_STAFF_USER',
-      entityType: 'user',
-      entityId: userId,
-      details: {status, passwordReset: newPassword.length >= 6},
-      ipAddress: getClientIp(req),
+    res.json({
+      success: true,
+      selfReset: userId === req.authUser!.id,
+      message: `تم إعادة تعيين كلمة مرور ${targetUser.full_name} بنجاح وإنهاء جميع جلساته السابقة.`,
     });
-
-    res.json({success: true, message: 'تم تحديث حالة المستخدم.'});
   });
 
   router.get('/audit-logs', requireAuth, requireRoles('admin'), (_req, res) => {

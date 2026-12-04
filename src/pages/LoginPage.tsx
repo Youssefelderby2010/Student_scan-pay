@@ -1,4 +1,19 @@
-import {ArrowLeft, Eye, EyeOff, Lock, QrCode, ShieldCheck, User, UserPlus} from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  GraduationCap,
+  KeyRound,
+  Lock,
+  QrCode,
+  ShieldAlert,
+  ShieldCheck,
+  User,
+  UserPlus,
+  Users,
+} from 'lucide-react';
 import React, {useState} from 'react';
 import {PWAInstallButton} from '../components/PWAInstallButton';
 import {ApiError, apiRequest, setAuthToken} from '../lib/api';
@@ -11,6 +26,8 @@ interface Props {
   onAuthSuccess: (user: AuthUser) => void;
   onGoRegister: () => void;
 }
+
+type RecoveryTab = 'student' | 'staff' | 'admin';
 
 export const LoginPage: React.FC<Props> = ({
   needsInitialSetup,
@@ -31,12 +48,48 @@ export const LoginPage: React.FC<Props> = ({
   const [adminPassword, setAdminPassword] = useState('');
   const [adminConfirmPassword, setAdminConfirmPassword] = useState('');
 
+  // Forgot password / recovery mode
+  const [recoveryMode, setRecoveryMode] = useState(false);
+  const [recoveryTab, setRecoveryTab] = useState<RecoveryTab>('student');
+  const [resetIdentifier, setResetIdentifier] = useState('');
+  const [resetNote, setResetNote] = useState('');
+  const [recoveryAdminUsername, setRecoveryAdminUsername] = useState('');
+  const [recoveryKey, setRecoveryKey] = useState('');
+  const [recoveryNewPass, setRecoveryNewPass] = useState('');
+  const [recoveryConfirmPass, setRecoveryConfirmPass] = useState('');
+  const [showRecoveryKey, setShowRecoveryKey] = useState(false);
+  const [showRecoveryPass, setShowRecoveryPass] = useState(false);
+
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [successMsg, setSuccessMsg] = useState('');
+
+  const openRecoveryMode = () => {
+    setError('');
+    setSuccessMsg('');
+    setRecoveryTab('student');
+    setResetIdentifier('');
+    setResetNote('');
+    setRecoveryAdminUsername('');
+    setRecoveryKey('');
+    setRecoveryNewPass('');
+    setRecoveryConfirmPass('');
+    setRecoveryMode(true);
+  };
+
+  const closeRecoveryMode = (preserveSuccess = false) => {
+    setError('');
+    if (!preserveSuccess) setSuccessMsg('');
+    setRecoveryKey('');
+    setRecoveryNewPass('');
+    setRecoveryConfirmPass('');
+    setRecoveryMode(false);
+  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setSuccessMsg('');
     setSubmitting(true);
     try {
       const res = await apiRequest<{token: string; user: AuthUser}>('/api/auth/login', {
@@ -77,6 +130,65 @@ export const LoginPage: React.FC<Props> = ({
       onAuthSuccess(res.user);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'تعذر إتمام الإعداد الأولي.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleRequestReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setSuccessMsg('');
+    setSubmitting(true);
+    try {
+      const res = await apiRequest<{success: boolean; message: string}>('/api/auth/request-password-reset', {
+        method: 'POST',
+        body: {
+          account_type: recoveryTab === 'staff' ? 'staff' : 'student',
+          identifier: resetIdentifier.trim(),
+          note: resetNote.trim(),
+        },
+        skipAuth: true,
+      });
+      setSuccessMsg(res.message);
+      setResetIdentifier('');
+      setResetNote('');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'تعذر إرسال طلب الاستعادة.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleAdminRecovery = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setSuccessMsg('');
+    if (recoveryNewPass.length < 8) {
+      setError('يجب أن لا تقل كلمة مرور المدير الجديدة عن 8 أحرف.');
+      return;
+    }
+    if (recoveryNewPass !== recoveryConfirmPass) {
+      setError('كلمتا المرور غير متطابقتين.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await apiRequest<{success: boolean; message: string}>('/api/auth/admin-recovery', {
+        method: 'POST',
+        body: {
+          username: recoveryAdminUsername.trim(),
+          recovery_key: recoveryKey.trim(),
+          new_password: recoveryNewPass,
+        },
+        skipAuth: true,
+      });
+      setIdentifier(recoveryAdminUsername.trim());
+      setPassword('');
+      setSuccessMsg(res.message);
+      closeRecoveryMode(true);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'تعذر التحقق من بيانات الاسترداد.');
     } finally {
       setSubmitting(false);
     }
@@ -175,7 +287,7 @@ export const LoginPage: React.FC<Props> = ({
             )}
           </section>
 
-          {/* Left Auth / Setup Form */}
+          {/* Left Auth / Setup / Recovery Form */}
           <section className="lg:col-span-6 rounded-2xl border border-slate-800/90 bg-[#111831] p-8 flex flex-col justify-center">
             {needsInitialSetup ? (
               <form onSubmit={handleInitialSetup} className="space-y-4">
@@ -278,6 +390,217 @@ export const LoginPage: React.FC<Props> = ({
                   {submitting ? 'جاري تهيئة النظام...' : 'إنشاء حساب المدير والبدء'}
                 </button>
               </form>
+            ) : recoveryMode ? (
+              <div className="space-y-5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-violet-400">
+                    <KeyRound className="w-5 h-5" />
+                    <h2 className="font-display text-xl font-bold text-white">استعادة كلمة المرور</h2>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => closeRecoveryMode(false)}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-400 hover:text-violet-300 transition-colors"
+                  >
+                    <ArrowRight className="w-3.5 h-3.5" />
+                    <span>العودة لتسجيل الدخول</span>
+                  </button>
+                </div>
+
+                {/* Account Type Tabs */}
+                <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-slate-800 bg-[#0B1124] p-1">
+                  {[
+                    {id: 'student' as const, label: 'طالب', icon: GraduationCap},
+                    {id: 'staff' as const, label: 'موظف / معلم', icon: Users},
+                    {id: 'admin' as const, label: 'طوارئ المدير', icon: ShieldAlert},
+                  ].map((tab) => {
+                    const Icon = tab.icon;
+                    const active = recoveryTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => {
+                          setRecoveryTab(tab.id);
+                          setError('');
+                          setSuccessMsg('');
+                        }}
+                        className={`flex items-center justify-center gap-1.5 rounded-lg py-2 px-2 text-xs font-semibold transition-colors ${
+                          active
+                            ? 'bg-violet-600 text-white shadow-sm'
+                            : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">{tab.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {error && (
+                  <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-4 py-3 text-xs text-rose-200 leading-relaxed">
+                    {error}
+                  </div>
+                )}
+
+                {successMsg && (
+                  <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-4 py-3 text-xs text-emerald-200 leading-relaxed flex items-start gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                    <span>{successMsg}</span>
+                  </div>
+                )}
+
+                {recoveryTab === 'student' || recoveryTab === 'staff' ? (
+                  <form onSubmit={handleRequestReset} className="space-y-4">
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      {recoveryTab === 'student'
+                        ? 'أدخل رقمك التعريفي الدائم (مثل ST-000001) أو رقم هاتفك المسجل لإرسال طلب إعادة تعيين كلمة المرور إلى إدارة المركز.'
+                        : 'أدخل اسم المستخدم الخاص بك لإرسال تنبيه لإدارة المركز لإعادة تعيين كلمة المرور من لوحة التحكم.'}
+                    </p>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                        {recoveryTab === 'student'
+                          ? 'كود الطالب (ST-000001) أو رقم الهاتف *'
+                          : 'اسم المستخدم *'}
+                      </label>
+                      <div className="relative">
+                        <User className="w-4 h-4 text-slate-500 absolute right-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          required
+                          dir="ltr"
+                          placeholder={recoveryTab === 'student' ? 'ST-000001' : 'username'}
+                          value={resetIdentifier}
+                          onChange={(e) => setResetIdentifier(e.target.value)}
+                          className="w-full rounded-lg border border-slate-700 bg-[#0B1124] pr-10 pl-3.5 py-2.5 text-sm font-mono-num text-white text-left focus:border-violet-500 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                        ملاحظة للإدارة (اختياري)
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={200}
+                        placeholder="مثال: رقم التواصل أو وقت الحصة"
+                        value={resetNote}
+                        onChange={(e) => setResetNote(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-[#0B1124] px-3.5 py-2.5 text-sm text-white focus:border-violet-500 focus:outline-none"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={submitting}
+                      className="w-full rounded-lg bg-violet-600 py-3 text-sm font-bold text-white hover:bg-violet-500 disabled:opacity-60 transition-colors"
+                    >
+                      {submitting ? 'جاري إرسال الطلب...' : 'إرسال طلب إعادة التعيين للإدارة'}
+                    </button>
+
+                    <div className="pt-3 border-t border-slate-800 text-[11px] text-slate-400 leading-relaxed">
+                      حرصاً على أمان حسابك، لا يتم كشف كلمة المرور القديمة أبداً؛ ستقوم إدارة المركز بتعيين كلمة مرور جديدة وتزويدك بها مباشرة.
+                    </div>
+                  </form>
+                ) : (
+                  <form onSubmit={handleAdminRecovery} className="space-y-4">
+                    <div className="rounded-lg border border-violet-500/30 bg-violet-950/25 px-3.5 py-2.5 text-[11px] text-violet-200 leading-relaxed">
+                      هذه الآلية مخصصة لطوارئ حساب المدير فقط وتتطلب مفتاح الاسترداد السري المضبوط في إعدادات بيئة Cloudflare (<span className="font-mono-num font-bold">ADMIN_RECOVERY_KEY</span>).
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                        اسم مستخدم المدير *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        dir="ltr"
+                        placeholder="admin"
+                        value={recoveryAdminUsername}
+                        onChange={(e) => setRecoveryAdminUsername(e.target.value)}
+                        className="w-full rounded-lg border border-slate-700 bg-[#0B1124] px-3.5 py-2.5 text-sm font-mono-num text-white text-left focus:border-violet-500 focus:outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                        مفتاح الاسترداد السري (ADMIN_RECOVERY_KEY) *
+                      </label>
+                      <div className="relative">
+                        <KeyRound className="w-4 h-4 text-slate-500 absolute right-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type={showRecoveryKey ? 'text' : 'password'}
+                          required
+                          dir="ltr"
+                          autoComplete="off"
+                          value={recoveryKey}
+                          onChange={(e) => setRecoveryKey(e.target.value)}
+                          className="w-full rounded-lg border border-slate-700 bg-[#0B1124] pr-10 pl-10 py-2.5 text-sm font-mono-num text-white text-left focus:border-violet-500 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowRecoveryKey((v) => !v)}
+                          className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                          aria-label="إظهار أو إخفاء مفتاح الاسترداد"
+                        >
+                          {showRecoveryKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                          كلمة المرور الجديدة (8 أحرف+) *
+                        </label>
+                        <div className="relative">
+                          <input
+                            type={showRecoveryPass ? 'text' : 'password'}
+                            required
+                            minLength={8}
+                            value={recoveryNewPass}
+                            onChange={(e) => setRecoveryNewPass(e.target.value)}
+                            className="w-full rounded-lg border border-slate-700 bg-[#0B1124] px-3.5 pl-9 py-2.5 text-sm text-white focus:border-violet-500 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowRecoveryPass((v) => !v)}
+                            className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                            aria-label="إظهار أو إخفاء كلمة المرور"
+                          >
+                            {showRecoveryPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                          </button>
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                          تأكيد كلمة المرور الجديدة *
+                        </label>
+                        <input
+                          type={showRecoveryPass ? 'text' : 'password'}
+                          required
+                          minLength={8}
+                          value={recoveryConfirmPass}
+                          onChange={(e) => setRecoveryConfirmPass(e.target.value)}
+                          className="w-full rounded-lg border border-slate-700 bg-[#0B1124] px-3.5 py-2.5 text-sm text-white focus:border-violet-500 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={submitting}
+                      className="w-full rounded-lg bg-violet-600 py-3 text-sm font-bold text-white hover:bg-violet-500 disabled:opacity-60 transition-colors"
+                    >
+                      {submitting ? 'جاري التحقق وإعادة التعيين...' : 'إعادة تعيين كلمة مرور المدير'}
+                    </button>
+                  </form>
+                )}
+              </div>
             ) : (
               <form onSubmit={handleLogin} className="space-y-5">
                 <div>
@@ -290,6 +613,13 @@ export const LoginPage: React.FC<Props> = ({
                 {error && (
                   <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-4 py-3 text-xs text-rose-200 leading-relaxed">
                     {error}
+                  </div>
+                )}
+
+                {successMsg && (
+                  <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-4 py-3 text-xs text-emerald-200 leading-relaxed flex items-start gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                    <span>{successMsg}</span>
                   </div>
                 )}
 
@@ -312,7 +642,16 @@ export const LoginPage: React.FC<Props> = ({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">كلمة المرور</label>
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <label className="block text-xs font-semibold text-slate-300">كلمة المرور</label>
+                    <button
+                      type="button"
+                      onClick={openRecoveryMode}
+                      className="text-xs font-semibold text-violet-400 hover:text-violet-300 transition-colors"
+                    >
+                      نسيت كلمة المرور؟
+                    </button>
+                  </div>
                   <div className="relative">
                     <Lock className="w-4 h-4 text-slate-500 absolute right-3.5 top-1/2 -translate-y-1/2" />
                     <input
@@ -352,3 +691,4 @@ export const LoginPage: React.FC<Props> = ({
     </div>
   );
 };
+

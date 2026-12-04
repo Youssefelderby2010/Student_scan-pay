@@ -467,6 +467,8 @@ export default function App() {
                               setNotifOpen(false);
                               if (n.type === 'registration' && user.role === 'admin') {
                                 setActiveSection('registrations');
+                              } else if (n.type === 'password_reset' && user.role === 'admin') {
+                                setActiveSection(n.related_entity === 'student' ? 'students' : 'settings');
                               }
                               apiRequest(`/api/notifications/${n.id}/read`, {method: 'PATCH'}).catch(() => {});
                               setNotifications((prev) =>
@@ -566,7 +568,10 @@ export default function App() {
             />
           )}
           {activeSection === 'settings' && user.role === 'admin' && (
-            <SettingsModule onSettingsUpdated={loadSettingsSummary} />
+            <SettingsModule
+              onSettingsUpdated={loadSettingsSummary}
+              onForceLogout={handleLogout}
+            />
           )}
         </main>
       </div>

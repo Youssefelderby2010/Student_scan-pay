@@ -1,4 +1,4 @@
-import {Database, Download, Plus, Shield, Users} from 'lucide-react';
+import {Database, Download, Eye, EyeOff, KeyRound, Plus, Shield, Users, X} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
 import {ApiError, apiRequest} from '../lib/api';
 import type {TeacherRecord, UserRole} from '../types';
@@ -30,9 +30,10 @@ interface AuditLogRow {
 
 interface Props {
   onSettingsUpdated: () => void;
+  onForceLogout?: () => void;
 }
 
-export const SettingsModule: React.FC<Props> = ({onSettingsUpdated}) => {
+export const SettingsModule: React.FC<Props> = ({onSettingsUpdated, onForceLogout}) => {
   const [subTab, setSubTab] = useState<'general' | 'users' | 'audit' | 'free-limits'>('general');
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [staff, setStaff] = useState<StaffUser[]>([]);
@@ -48,6 +49,14 @@ export const SettingsModule: React.FC<Props> = ({onSettingsUpdated}) => {
   const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('accountant');
   const [newTeacherId, setNewTeacherId] = useState('');
+
+  // Reset staff/teacher password modal
+  const [resetUser, setResetUser] = useState<StaffUser | null>(null);
+  const [resetPasswordVal, setResetPasswordVal] = useState('');
+  const [resetConfirmVal, setResetConfirmVal] = useState('');
+  const [showResetPass, setShowResetPass] = useState(false);
+  const [resettingUser, setResettingUser] = useState(false);
+  const [resetUserError, setResetUserError] = useState('');
 
   const loadAll = () => {
     Promise.all([
@@ -124,6 +133,51 @@ export const SettingsModule: React.FC<Props> = ({onSettingsUpdated}) => {
       loadAll();
     } catch (err) {
       setBanner({type: 'error', text: err instanceof ApiError ? err.message : 'تعذر تحديث الحالة.'});
+    }
+  };
+
+  const openResetUserModal = (u: StaffUser) => {
+    setResetUser(u);
+    setResetPasswordVal('');
+    setResetConfirmVal('');
+    setShowResetPass(false);
+    setResetUserError('');
+  };
+
+  const handleResetUserPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetUser) return;
+    setResetUserError('');
+    if (resetPasswordVal.trim().length < 6) {
+      setResetUserError('كلمة المرور الجديدة يجب أن لا تقل عن 6 أحرف.');
+      return;
+    }
+    if (resetPasswordVal !== resetConfirmVal) {
+      setResetUserError('كلمتا المرور غير متطابقتين.');
+      return;
+    }
+    setResettingUser(true);
+    try {
+      const res = await apiRequest<{message: string; selfReset?: boolean}>(
+        `/api/users/${resetUser.id}/reset-password`,
+        {
+          method: 'POST',
+          body: {new_password: resetPasswordVal.trim()},
+        }
+      );
+      setBanner({type: 'success', text: res.message});
+      setResetUser(null);
+      setResetPasswordVal('');
+      setResetConfirmVal('');
+      if (res.selfReset && onForceLogout) {
+        onForceLogout();
+        return;
+      }
+      loadAll();
+    } catch (err) {
+      setResetUserError(err instanceof ApiError ? err.message : 'تعذر إعادة تعيين كلمة المرور.');
+    } finally {
+      setResettingUser(false);
     }
   };
 
@@ -401,18 +455,34 @@ export const SettingsModule: React.FC<Props> = ({onSettingsUpdated}) => {
                         {u.status === 'active' ? 'مفعل' : 'موقوف'}
                       </td>
                       <td className="py-3 px-2">
-                        <button
-                          type="button"
-                          onClick={() => handleToggleUserStatus(u)}
-                          className="text-xs text-slate-300 hover:text-white underline"
-                        >
-                          {u.status === 'active' ? 'إيقاف' : 'تفعيل'}
-                        </button>
+                        <div className="flex items-center gap-2 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => openResetUserModal(u)}
+                            className="inline-flex items-center gap-1 rounded-md border border-violet-500/40 bg-violet-950/30 px-2 py-1 text-[11px] font-semibold text-violet-200 hover:bg-violet-900/50"
+                          >
+                            <KeyRound className="w-3 h-3" />
+                            <span>إعادة تعيين</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleUserStatus(u)}
+                            className="text-xs text-slate-300 hover:text-white underline"
+                          >
+                            {u.status === 'active' ? 'إيقاف' : 'تفعيل'}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
+            </div>
+
+            <div className="mt-5 rounded-lg border border-violet-500/25 bg-violet-950/20 p-3.5 text-[11px] text-slate-300 leading-relaxed">
+              <span className="font-bold text-violet-300">استرداد طوارئ لحساب المدير: </span>
+              لضمان استرداد حساب المدير في حالة فقدان كلمة المرور دون كشفها، تأكد من ضبط السر المشفر{' '}
+              <span className="font-mono-num font-bold text-white">ADMIN_RECOVERY_KEY</span> في إعدادات متغيرات بيئة Cloudflare Pages (بطول 16 حرفاً على الأقل).
             </div>
           </div>
         </div>
@@ -490,6 +560,110 @@ export const SettingsModule: React.FC<Props> = ({onSettingsUpdated}) => {
               <p>• التطبيق قابل للتثبيت على أندرويد وآيفون كـ PWA.</p>
               <p>• المعاملات المالية وتسجيل الحضور لا تتم مزامنتها دون اتصال لضمان عدم تكرار القيود أو فقدان الدقة المحاسبية.</p>
             </div>
+          </div>
+        </div>
+      )}
+      {/* Reset Staff / Teacher / Admin Password Modal */}
+      {resetUser && (
+        <div className="fixed inset-0 z-50 overflow-y-auto bg-black/75 p-4 flex items-center justify-center">
+          <div className="w-full max-w-md rounded-xl border border-slate-700 bg-[#0F172A] p-6 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
+              <div className="flex items-center gap-2 text-violet-400">
+                <KeyRound className="w-5 h-5" />
+                <h3 className="font-display text-base font-bold text-white">
+                  إعادة تعيين كلمة مرور المستخدم
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResetUser(null)}
+                className="rounded-lg p-1 text-slate-400 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="rounded-lg border border-slate-800 bg-[#0B1124] p-3.5 mb-4 space-y-1 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">الاسم:</span>
+                <span className="font-bold text-white">{resetUser.full_name}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">اسم المستخدم:</span>
+                <span className="font-mono-num font-bold text-violet-300">{resetUser.username}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-400">الدور:</span>
+                <span className="text-slate-200">{ROLE_LABELS[resetUser.role]}</span>
+              </div>
+            </div>
+
+            <p className="text-[11px] text-slate-400 mb-4 leading-relaxed">
+              سيتم تشفير كلمة المرور الجديدة بـ PBKDF2-SHA256 وإنهاء جميع الجلسات النشطة لهذا الحساب فوراً وتسجيل العملية في سجل التدقيق.
+            </p>
+
+            {resetUserError && (
+              <div className="mb-4 rounded-lg border border-rose-500/40 bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-200">
+                {resetUserError}
+              </div>
+            )}
+
+            <form onSubmit={handleResetUserPassword} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">
+                  كلمة المرور الجديدة (6 أحرف على الأقل) *
+                </label>
+                <div className="relative">
+                  <input
+                    type={showResetPass ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    value={resetPasswordVal}
+                    onChange={(e) => setResetPasswordVal(e.target.value)}
+                    className="w-full rounded-lg border border-slate-700 bg-[#0B1124] px-3 pl-10 py-2 text-sm text-white focus:border-violet-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowResetPass((v) => !v)}
+                    className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                    aria-label="إظهار أو إخفاء كلمة المرور"
+                  >
+                    {showResetPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">
+                  تأكيد كلمة المرور الجديدة *
+                </label>
+                <input
+                  type={showResetPass ? 'text' : 'password'}
+                  required
+                  minLength={6}
+                  value={resetConfirmVal}
+                  onChange={(e) => setResetConfirmVal(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-[#0B1124] px-3 py-2 text-sm text-white focus:border-violet-500 focus:outline-none"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setResetUser(null)}
+                  className="rounded-lg border border-slate-700 px-4 py-2 text-xs font-semibold text-slate-300 hover:text-white"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  disabled={resettingUser}
+                  className="rounded-lg bg-violet-600 px-5 py-2 text-xs font-bold text-white hover:bg-violet-500 disabled:opacity-50"
+                >
+                  {resettingUser ? 'جاري التحديث...' : 'حفظ كلمة المرور الجديدة'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}
