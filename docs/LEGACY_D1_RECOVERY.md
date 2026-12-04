@@ -60,3 +60,20 @@ Only after all checks pass should a reviewed migration be run against production
 ## Important
 
 This document and the companion SQL are inspection-only. They do not modify Cloudflare D1 or deploy the app. The exact migration cannot safely be authored from the error message alone; it depends on the real `sqlite_schema` and `PRAGMA table_info` output.
+
+
+## Additional blockers found during code review
+
+The current runtime API is still written for numeric tenant IDs in several critical paths:
+- the tenant helper defaults and fallback checks use numeric `1`;
+- first-admin setup inserts tenant ID `1` and updates `tenants WHERE id = 1`;
+- public tenant lookup types the tenant key as a number;
+- new-tenant creation reads `last_row_id` from `tenants`, although the inspected live key is text;
+- super-admin tenant routes parse tenant IDs with `Number(...)` and numeric-only URL patterns;
+- renewal notifications contain a hard-coded tenant ID `1`.
+
+Therefore, adding missing SaaS tables alone will **not** repair the live application. A complete TEXT-ID runtime conversion is required before any migration or deployment.
+
+The repository's current `wrangler.toml` also names D1 database `student_scan_pay_db` with ID `59dba074-7a32-4c10-9efd-3fe1dd631b67`. This must be compared with the actual production Pages `DB` binding before deployment; do not assume the repository config points to the active database.
+
+The candidate SQL has been moved out of `migrations/` into `docs/drafts/` so the local migration runner cannot automatically pick it up. It remains review-only and has not been executed or tested against production.
