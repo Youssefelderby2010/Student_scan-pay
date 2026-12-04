@@ -713,14 +713,13 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     // 1. AUTHENTICATION & FIRST-RUN SETUP
     // =======================================================================
     if (path === '/auth/status' && method === 'GET') {
-      const tenantSlug = url.searchParams.get('tenant') || 'default';
-      const targetTenant = (await resolvePublicTenant(db, tenantSlug)) || {
-        id: 1,
-        name: 'Scan & Pay',
-        slug: 'default',
-        status: 'active' as const,
-      };
-      const adminRow = await db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'admin'`).first<{c: number}>();
+      const tenantSlug = cleanSlug(url.searchParams.get('tenant') || 'default') || 'default';
+      const targetTenant = await resolvePublicTenant(db, tenantSlug);
+      if (!targetTenant) return json({error: 'المؤسسة غير موجودة.'}, 404);
+      const adminRow = await db
+        .prepare(`SELECT COUNT(*) as c FROM users WHERE tenant_id = ? AND role = 'admin'`)
+        .bind(targetTenant.id)
+        .first<{c: number}>();
       const [rawCenterName, currencyLabel, regOpen] = await Promise.all([
         getSetting(db, 'center_name', targetTenant.name || 'Scan & Pay', targetTenant.id),
         getSetting(db, 'currency_label', 'ج.م', targetTenant.id),
@@ -742,11 +741,17 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     }
 
     if (path === '/auth/setup-admin' && method === 'POST') {
-      const adminRow = await db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'admin'`).first<{c: number}>();
+      const body = await readJsonBody(request);
+      const setupTenant = await resolvePublicTenant(db, cleanSlug(body.tenant_slug || url.searchParams.get('tenant') || 'default') || 'default');
+      if (!setupTenant) return json({error: 'المؤسسة المحددة غير موجودة.'}, 404);
+      const setupTenantId = setupTenant.id;
+      const adminRow = await db
+        .prepare(`SELECT COUNT(*) as c FROM users WHERE tenant_id = ? AND role = 'admin'`)
+        .bind(setupTenantId)
+        .first<{c: number}>();
       if ((adminRow?.c || 0) > 0) {
         return json({error: 'تم إعداد حساب المدير مسبقاً. يرجى تسجيل الدخول.'}, 403);
       }
-      const body = await readJsonBody(request);
       const fullName = cleanText(body.full_name, 120);
       const username = cleanText(body.username, 80).toLowerCase();
       const phone = normalizePhone(body.phone || '');
@@ -773,29 +778,31 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         .run();
       const adminId = ins.meta.last_row_id;
 
-      // Grant initial owner Super Admin access automatically
-      await db
-        .prepare(`INSERT OR IGNORE INTO platform_admins (user_id, is_active) VALUES (?, 1)`)
-        .bind(adminId)
-        .run();
+      // Only the platform's default workspace owner receives platform-level access.
+      if (setupTenantId === 1) {
+        await db
+          .prepare(`INSERT OR IGNORE INTO platform_admins (user_id, is_active) VALUES (?, 1)`)
+          .bind(adminId)
+          .run();
+      }
 
       if (centerName) {
         await Promise.all([
-          setSetting(db, 'center_name', centerName, 1),
-          db.prepare(`UPDATE tenants SET name = ?, updated_at = datetime('now') WHERE id = 1`).bind(centerName).run(),
+          setSetting(db, 'center_name', centerName, setupTenantId),
+          db.prepare(`UPDATE tenants SET name = ?, updated_at = datetime('now') WHERE id = ?`).bind(centerName, setupTenantId).run(),
         ]);
       }
       await writeAuditLog(db, {
-        tenantId: 1,
+        tenantId: setupTenantId,
         userId: adminId,
         action: 'ADMIN_INITIAL_SETUP',
         entityType: 'user',
         entityId: adminId,
-        details: {username, superAdminGranted: true},
+        details: {username, superAdminGranted: setupTenantId === 1},
         ipAddress: ip,
       });
 
-      const token = await createSession(db, adminId, 1);
+      const token = await createSession(db, adminId, setupTenantId);
       const user = await loadAuthUserById(db, adminId);
       return json({token, user}, 201);
     }
@@ -813,14 +820,20 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const normalizedLower = identifier.toLowerCase();
       const normalizedUpper = identifier.toUpperCase();
       const normalizedPhone = normalizePhone(identifier);
+      const loginTenant = await resolvePublicTenant(
+        db,
+        cleanSlug(body.tenant_slug || url.searchParams.get('tenant') || 'default') || 'default'
+      );
+      if (!loginTenant) return json({error: 'المؤسسة المحددة غير موجودة.'}, 404);
 
       // Optional env ADMIN_INITIAL_PASSWORD support for bootstrapping
       const envAdminPass = env.ADMIN_INITIAL_PASSWORD?.trim();
       if (envAdminPass && normalizedLower === 'admin' && password === envAdminPass) {
         let adminIdRow = await db
-          .prepare(`SELECT id, tenant_id FROM users WHERE role = 'admin' ORDER BY id ASC LIMIT 1`)
+          .prepare(`SELECT id, tenant_id FROM users WHERE tenant_id = ? AND role = 'admin' ORDER BY id ASC LIMIT 1`)
+          .bind(loginTenant.id)
           .first<{id: number; tenant_id: number}>();
-        if (!adminIdRow) {
+        if (!adminIdRow && loginTenant.id === 1) {
           const hashed = await hashPasswordWeb(envAdminPass);
           const ins = await db
             .prepare(`INSERT INTO users (tenant_id, username, full_name, phone, password_hash, role, status) VALUES (1, 'admin', 'مدير النظام', '', ?, 'admin', 'active')`)
@@ -841,14 +854,16 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           `SELECT u.*, s.status as student_status
            FROM users u
            LEFT JOIN students s ON s.id = u.student_id AND s.tenant_id = u.tenant_id
-           WHERE LOWER(u.username) = ?
+           WHERE u.tenant_id = ? AND (
+              LOWER(u.username) = ?
               OR UPPER(u.username) = ?
               OR (u.phone != '' AND u.phone = ?)
               OR UPPER(s.student_code) = ?
               OR LOWER(TRIM(u.full_name)) = ?
+           )
            ORDER BY CASE WHEN u.role = 'admin' THEN 0 ELSE 1 END, u.id ASC`
         )
-        .bind(normalizedLower, normalizedUpper, normalizedPhone || identifier, normalizedUpper, normalizedLower)
+        .bind(loginTenant.id, normalizedLower, normalizedUpper, normalizedPhone || identifier, normalizedUpper, normalizedLower)
         .all<Record<string, unknown>>();
 
       let matchedRow: Record<string, unknown> | null = null;
