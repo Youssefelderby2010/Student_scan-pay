@@ -166,10 +166,15 @@ export function createApiRouter(): Router {
   router.get('/auth/status', (_req, res) => {
     const adminCount = getAdminCount();
     const hasEnvAdminPass = Boolean(process.env.ADMIN_INITIAL_PASSWORD?.trim());
+    const rawCenterName = getSetting('center_name', 'Scan & Pay');
+    const centerName =
+      !rawCenterName || /^(student\s+scan\s*&\s*pay|arqam|arqm|أرقام)$/i.test(rawCenterName.trim())
+        ? 'Scan & Pay'
+        : rawCenterName;
     res.json({
       needsInitialSetup: adminCount === 0,
       hasEnvAdminPassword: hasEnvAdminPass,
-      centerName: getSetting('center_name', 'Scan & Pay'),
+      centerName,
       currencyLabel: getSetting('currency_label', 'ج.م'),
       registrationOpen: getSetting('registration_open', '1') === '1',
     });

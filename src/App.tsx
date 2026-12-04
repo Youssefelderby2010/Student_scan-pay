@@ -74,6 +74,14 @@ function getInitials(name: string): string {
   return `${parts[0][0]}${parts[1][0]}`;
 }
 
+function normalizeBrandName(name?: string | null): string {
+  const trimmed = (name || '').trim();
+  if (!trimmed || /^(student\s+scan\s*&\s*pay|arqam|arqm|أرقام)$/i.test(trimmed)) {
+    return 'Scan & Pay';
+  }
+  return trimmed;
+}
+
 export default function App() {
   const [routeMode, setRouteMode] = useState<'app' | 'register'>(() =>
     window.location.pathname.startsWith('/register') ? 'register' : 'app'
@@ -102,9 +110,7 @@ export default function App() {
     }>('/api/auth/status', {skipAuth: true})
       .then((res) => {
         setNeedsInitialSetup(res.needsInitialSetup);
-        setCenterName(
-          !res.centerName || res.centerName === 'Student Scan & Pay' ? 'Scan & Pay' : res.centerName
-        );
+        setCenterName(normalizeBrandName(res.centerName));
         setCurrencyLabel(res.currencyLabel || 'ج.م');
         setRegistrationOpen(res.registrationOpen);
       })
@@ -133,9 +139,7 @@ export default function App() {
     apiRequest<{settings: Record<string, string>}>('/api/settings')
       .then((res) => {
         if (res.settings.center_name) {
-          setCenterName(
-            res.settings.center_name === 'Student Scan & Pay' ? 'Scan & Pay' : res.settings.center_name
-          );
+          setCenterName(normalizeBrandName(res.settings.center_name));
         }
         if (res.settings.currency_label) setCurrencyLabel(res.settings.currency_label);
         if (res.settings.receipt_footer) setReceiptFooter(res.settings.receipt_footer);

@@ -1,6 +1,6 @@
-# Student Scan & Pay — دليل النشر والنسخ الاحتياطي والاختبار (الباقة المجانية)
+# Scan & Pay — دليل النشر والنسخ الاحتياطي والاختبار (الباقة المجانية)
 
-تم بناء **Student Scan & Pay** بالكامل باستخدام تقنيات مفتوحة المصدر وخدمات مجانية فقط (بدون أي خدمات SMS أو OTP أو QR أو PDF أو Excel مدفوعة).
+تم بناء **Scan & Pay** بالكامل باستخدام تقنيات مفتوحة المصدر وخدمات مجانية فقط (بدون أي خدمات SMS أو OTP أو QR أو PDF أو Excel مدفوعة).
 
 ---
 
@@ -34,7 +34,7 @@
 ```bash
 git init
 git add .
-git commit -m "Initial Student Scan & Pay release"
+git commit -m "Initial Scan & Pay release"
 git branch -M main
 git remote add origin https://github.com/<USERNAME>/student-scan-pay.git
 git push -u origin main

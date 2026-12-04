@@ -48,7 +48,7 @@ export const AppFooter: React.FC = () => {
 
         {/* Copyright */}
         <p dir="ltr" className="text-[11px] text-slate-500 whitespace-nowrap">
-          © 2026 All Rights Reserved.
+          © 2026 Scan &amp; Pay. All Rights Reserved.
         </p>
       </div>
     </footer>

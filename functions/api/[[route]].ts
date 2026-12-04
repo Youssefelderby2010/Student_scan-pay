@@ -1,5 +1,5 @@
 /**
- * Cloudflare Pages Functions API for Student Scan & Pay
+ * Cloudflare Pages Functions API for Scan & Pay
  * Runs natively on Cloudflare Pages Free + Cloudflare D1 Free (binding: env.DB).
  *
  * Zero Node.js dependencies, zero local SQLite files, zero paid external APIs.
@@ -446,11 +446,15 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     // =======================================================================
     if (path === '/auth/status' && method === 'GET') {
       const adminRow = await db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'admin'`).first<{c: number}>();
-      const [centerName, currencyLabel, regOpen] = await Promise.all([
+      const [rawCenterName, currencyLabel, regOpen] = await Promise.all([
         getSetting(db, 'center_name', 'Scan & Pay'),
         getSetting(db, 'currency_label', 'ج.م'),
         getSetting(db, 'registration_open', '1'),
       ]);
+      const centerName =
+        !rawCenterName || /^(student\s+scan\s*&\s*pay|arqam|arqm|أرقام)$/i.test(rawCenterName.trim())
+          ? 'Scan & Pay'
+          : rawCenterName;
       const hasEnv = Boolean(env.ADMIN_INITIAL_PASSWORD?.trim());
       return json({
         needsInitialSetup: (adminRow?.c || 0) === 0,

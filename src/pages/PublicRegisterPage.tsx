@@ -102,7 +102,12 @@ export const PublicRegisterPage: React.FC<Props> = ({onBackToLogin}) => {
     }>('/api/public/registration-options', {skipAuth: true})
       .then((res) => {
         setRegistrationOpen(res.registrationOpen);
-        setCenterName(res.centerName);
+        const rawName = (res.centerName || '').trim();
+        setCenterName(
+          !rawName || /^(student\s+scan\s*&\s*pay|arqam|arqm|أرقام)$/i.test(rawName)
+            ? 'Scan & Pay'
+            : rawName
+        );
         setCurrencyLabel(res.currencyLabel);
         setTeachers(res.teachers);
         setGroups(res.groups);

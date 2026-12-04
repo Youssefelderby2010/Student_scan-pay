@@ -1,4 +1,4 @@
--- Student Scan & Pay — Cloudflare D1 / SQLite Normalized Schema
+-- Scan & Pay — Cloudflare D1 / SQLite Normalized Schema
 -- Migration: 0001_initial_schema.sql
 -- Compatible with Cloudflare D1 (SQLite) and better-sqlite3
 
