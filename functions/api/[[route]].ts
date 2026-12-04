@@ -842,7 +842,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           await db.prepare(`INSERT OR IGNORE INTO platform_admins (user_id, is_active) VALUES (?, 1)`).bind(ins.meta.last_row_id).run();
           adminIdRow = {id: ins.meta.last_row_id, tenant_id: 1};
         }
-        const adminUser = await loadAuthUserById(db, adminIdRow.id);
+        const adminUser = adminIdRow ? await loadAuthUserById(db, adminIdRow.id) : null;
         if (adminUser) {
           const token = await createSession(db, adminUser.id, adminUser.tenant_id);
           return json({token, user: adminUser});
