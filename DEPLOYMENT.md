@@ -68,6 +68,33 @@ npx wrangler d1 execute student_scan_pay_db --remote --command="SELECT pa.id, u.
 npx wrangler d1 execute student_scan_pay_db --remote --command="SELECT tenant_id, COUNT(*) as students_count FROM students GROUP BY tenant_id;"
 ```
 
+### ملاحظة مهمة عند وجود قاعدة غير متوافقة أو ترحيل SaaS جزئي
+
+إذا كانت قاعدة D1 الحالية تحتوي على جدول `tenants` بمعرّف نصي مثل `main_tenant`، أو ظهر الخطأ `no such column: students.tenant_id`، فلا تشغّل ترحيل `0002` مرة أخرى على هذه القاعدة. هذا يعني أن بنيتها لا تطابق المخطط الذي يعتمد عليه كود المنصة (معرّف مؤسسة رقمي، وعمود `tenant_id` في كل الجداول التشغيلية).
+
+المسار الآمن هو إنشاء قاعدة D1 جديدة مستقلة وترك القاعدة القديمة دون أي تعديل:
+1. أنشئ قاعدة جديدة باسم `student_scan_pay_saas_db`.
+2. حدّث `database_name` و`database_id` في `wrangler.toml` إلى بيانات القاعدة الجديدة، ثم اربط Binding باسم `DB` بقاعدة D1 الجديدة في إعدادات Cloudflare Pages.
+3. نفّذ ترحيل `0001_initial_schema.sql` أولاً، ثم `0002_saas_multi_tenant.sql` مرة واحدة فقط، على القاعدة الجديدة.
+4. تحقق من اكتمال الأعمدة قبل نشر التطبيق:
+
+```sql
+SELECT name FROM sqlite_master
+WHERE type = 'table'
+ORDER BY name;
+
+PRAGMA table_info(students);
+PRAGMA table_info(users);
+PRAGMA table_info(tenants);
+
+SELECT id, name, slug, status FROM tenants;
+SELECT tenant_id, COUNT(*) AS students_count
+FROM students
+GROUP BY tenant_id;
+```
+
+يجب أن يكون `tenants.id` رقمياً، وأن يظهر `tenant_id` في جدول `students` وباقي الجداول المذكورة في ترحيل `0002`. لا تغيّر ربط Pages إلى القاعدة الجديدة إلا بعد نجاح الترحيل والتحقق. احتفظ بالقاعدة القديمة كنسخة احتياطية ولا تحذفها.
+
 ### الخطوة 3: ربط GitHub بـ Cloudflare Pages
 1. افتح لوحة تحكم **Cloudflare Dashboard → Workers & Pages → Create application → Pages → Connect to Git**.
 2. اختر مستودع `student-scan-pay`.
