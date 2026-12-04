@@ -1,15 +1,15 @@
 -- Scan & Pay — Safe Additive SaaS Subscription Migration (Cloudflare D1 TEXT Tenant Compatibility)
 -- Target: Production Cloudflare D1 database where `tenants.id` and `*.tenant_id` are TEXT
---         (e.g., 'main_tenant', 'arqm') and the 5 SaaS subscription tables are not yet created.
+--         (e.g., 'main_tenant', 'arqm', 'modern') and the 5 SaaS subscription tables are not yet created.
 --
 -- SAFETY GUARANTEES:
 -- 1. Strictly additive & 100% idempotent (`CREATE TABLE IF NOT EXISTS`, `INSERT OR IGNORE`, `CREATE INDEX IF NOT EXISTS`).
 -- 2. NEVER alters, drops, or recreates `tenants`, `users`, `students`, `teachers`, `groups`,
 --    `attendance`, `monthly_fees`, `payments`, `sessions`, `settings`, or `notifications`.
 -- 3. NEVER modifies any user credentials, password hashes, sessions, or existing tenant statuses
---    (`main_tenant` stays 'active', `arqm` stays 'suspended').
+--    (`main_tenant`, `arqm`, `modern` keep their exact current statuses).
 -- 4. NEVER invents unconfirmed default subscription rows or dates for existing tenants.
--- 5. Registers ONLY User ID 1 (admin of `main_tenant`) as Super Admin in `platform_admins`.
+-- 5. Registers ONLY active User ID 1 (admin of `main_tenant`) as Super Admin in `platform_admins`.
 
 -- 1. Platform-Level Settings (SaaS pricing, trial days, warning days, renewal instructions)
 CREATE TABLE IF NOT EXISTS platform_settings (
@@ -33,14 +33,15 @@ CREATE TABLE IF NOT EXISTS platform_admins (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
--- Register ONLY existing platform owner (User ID 1, admin of main_tenant).
--- User ID 6 (arqm admin) is explicitly excluded and remains Tenant Admin only.
+-- Register ONLY existing active platform owner (User ID 1, admin of main_tenant).
+-- Admins of other tenants (e.g., arqm, modern) are explicitly excluded and remain Tenant Admins only.
 INSERT OR IGNORE INTO platform_admins (user_id, is_active)
 SELECT u.id, 1
 FROM users u
 WHERE u.id = 1
   AND u.role = 'admin'
-  AND (u.tenant_id = 'main_tenant' OR CAST(u.tenant_id AS TEXT) = '1');
+  AND u.status = 'active'
+  AND u.tenant_id = 'main_tenant';
 
 -- 3. Per-Tenant Settings Table (tenant_id TEXT matches tenants.id TEXT)
 CREATE TABLE IF NOT EXISTS tenant_settings (
