@@ -45,7 +45,7 @@ export const SettingsModule: React.FC<Props> = ({user, onSettingsUpdated, onForc
   const [banner, setBanner] = useState<{type: 'success' | 'error'; text: string} | null>(null);
 
   const tenantRegisterUrl =
-    user.tenant_slug && user.tenant_slug !== 'default'
+    user.tenant_slug && user.tenant_slug !== 'default' && user.tenant_slug !== 'main_tenant'
       ? `${window.location.origin}/register?tenant=${encodeURIComponent(user.tenant_slug)}`
       : `${window.location.origin}/register`;
 

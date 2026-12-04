@@ -38,7 +38,7 @@ type Role = 'admin' | 'teacher' | 'accountant' | 'attendance_operator' | 'studen
 
 interface TenantSubscriptionSummary {
   id: number | null;
-  tenant_id: number;
+  tenant_id: string;
   plan_name: string;
   status: 'trial' | 'active' | 'expired' | 'suspended';
   effective_status: 'trial' | 'active' | 'expired' | 'suspended';
@@ -63,12 +63,33 @@ interface AuthUser {
   teacher_id: number | null;
   student_id: number | null;
   status: string;
-  tenant_id: number;
+  tenant_id: string;
   tenant_name: string;
   tenant_slug: string;
   tenant_status: 'active' | 'suspended';
   is_super_admin: boolean;
   subscription?: TenantSubscriptionSummary;
+}
+
+interface SchemaCapabilities {
+  hasTenantsTable: boolean;
+  tenantsIdIsText: boolean;
+  hasTenantSlug: boolean;
+  hasTenantPhone: boolean;
+  hasTenantEmail: boolean;
+  hasTenantAddress: boolean;
+  hasTenantStatus: boolean;
+  hasTenantCreatedAt: boolean;
+  hasTenantUpdatedAt: boolean;
+  hasTenantSettingsTable: boolean;
+  hasPlatformAdminsTable: boolean;
+  hasPlatformSettingsTable: boolean;
+  hasSubscriptionsTable: boolean;
+  hasSubscriptionPaymentsTable: boolean;
+  hasSettingsTable: boolean;
+  settingsHasTenantId: boolean;
+  settingsHasUpdatedAt: boolean;
+  defaultTenantId: string;
 }
 
 // ============================================================================
@@ -291,43 +312,258 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown>> 
 }
 
 // ============================================================================
-// D1 Database & Multi-Tenant SaaS Helpers
+// D1 Database & Multi-Tenant Schema-Resilient Helpers
+// Supports both legacy/production TEXT tenant_id ('main_tenant') without
+// optional SaaS tables AND upgraded multi-tenant schemas seamlessly.
 // ============================================================================
-async function getSetting(db: D1Database, key: string, defaultValue = '', tenantId = 1): Promise<string> {
-  const row = await db
-    .prepare('SELECT value FROM tenant_settings WHERE tenant_id = ? AND key = ?')
-    .bind(tenantId, key)
-    .first<{value: string}>();
-  if (row) return row.value;
-  if (tenantId === 1) {
-    const fallback = await db.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first<{value: string}>();
-    if (fallback) return fallback.value;
+function normalizeTenantId(val: unknown, fallback = 'main_tenant'): string {
+  if (val === null || val === undefined) return fallback;
+  const s = String(val).trim();
+  return s.length > 0 ? s : fallback;
+}
+
+const schemaCapsCache = new WeakMap<D1Database, Promise<SchemaCapabilities>>();
+
+async function inspectSchemaCapabilities(db: D1Database): Promise<SchemaCapabilities> {
+  const tablesRes = await db
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
+    .all<{name: string}>();
+  const tableSet = new Set(tablesRes.results.map((r) => r.name));
+
+  const hasTenantsTable = tableSet.has('tenants');
+  const hasSettingsTable = tableSet.has('settings');
+  const hasTenantSettingsTable = tableSet.has('tenant_settings');
+  const hasPlatformAdminsTable = tableSet.has('platform_admins');
+  const hasPlatformSettingsTable = tableSet.has('platform_settings');
+  const hasSubscriptionsTable = tableSet.has('subscriptions');
+  const hasSubscriptionPaymentsTable = tableSet.has('subscription_payments');
+
+  let tenantsIdIsText = true;
+  let hasTenantSlug = false;
+  let hasTenantPhone = false;
+  let hasTenantEmail = false;
+  let hasTenantAddress = false;
+  let hasTenantStatus = false;
+  let hasTenantCreatedAt = false;
+  let hasTenantUpdatedAt = false;
+  let defaultTenantId = 'main_tenant';
+
+  if (hasTenantsTable) {
+    const tColsRes = await db.prepare('PRAGMA table_info(tenants)').all<{name: string; type: string}>();
+    const tCols = new Map(tColsRes.results.map((c) => [c.name.toLowerCase(), (c.type || '').toUpperCase()]));
+    const idType = tCols.get('id') || 'TEXT';
+    tenantsIdIsText = !idType.includes('INT');
+    hasTenantSlug = tCols.has('slug');
+    hasTenantPhone = tCols.has('phone');
+    hasTenantEmail = tCols.has('email');
+    hasTenantAddress = tCols.has('address');
+    hasTenantStatus = tCols.has('status');
+    hasTenantCreatedAt = tCols.has('created_at');
+    hasTenantUpdatedAt = tCols.has('updated_at');
+
+    const mainRow = await db
+      .prepare(`SELECT id FROM tenants WHERE id = 'main_tenant' LIMIT 1`)
+      .first<{id: string | number}>();
+    if (mainRow && mainRow.id != null) {
+      defaultTenantId = String(mainRow.id);
+    } else {
+      const firstRow = await db
+        .prepare('SELECT id FROM tenants ORDER BY rowid ASC LIMIT 1')
+        .first<{id: string | number}>();
+      if (firstRow && firstRow.id != null) {
+        defaultTenantId = String(firstRow.id);
+      }
+    }
+  } else {
+    const firstUserTenant = await db
+      .prepare('SELECT tenant_id FROM users WHERE tenant_id IS NOT NULL ORDER BY id ASC LIMIT 1')
+      .first<{tenant_id: string | number}>()
+      .catch(() => null);
+    if (firstUserTenant && firstUserTenant.tenant_id != null) {
+      defaultTenantId = String(firstUserTenant.tenant_id);
+    }
+  }
+
+  let settingsHasTenantId = false;
+  let settingsHasUpdatedAt = false;
+  if (hasSettingsTable) {
+    const sColsRes = await db.prepare('PRAGMA table_info(settings)').all<{name: string}>();
+    const sCols = new Set(sColsRes.results.map((c) => c.name.toLowerCase()));
+    settingsHasTenantId = sCols.has('tenant_id');
+    settingsHasUpdatedAt = sCols.has('updated_at');
+  }
+
+  return {
+    hasTenantsTable,
+    tenantsIdIsText,
+    hasTenantSlug,
+    hasTenantPhone,
+    hasTenantEmail,
+    hasTenantAddress,
+    hasTenantStatus,
+    hasTenantCreatedAt,
+    hasTenantUpdatedAt,
+    hasTenantSettingsTable,
+    hasPlatformAdminsTable,
+    hasPlatformSettingsTable,
+    hasSubscriptionsTable,
+    hasSubscriptionPaymentsTable,
+    hasSettingsTable,
+    settingsHasTenantId,
+    settingsHasUpdatedAt,
+    defaultTenantId,
+  };
+}
+
+function getSchemaCapabilities(db: D1Database): Promise<SchemaCapabilities> {
+  let cached = schemaCapsCache.get(db);
+  if (!cached) {
+    cached = inspectSchemaCapabilities(db).catch((err) => {
+      schemaCapsCache.delete(db);
+      throw err;
+    });
+    schemaCapsCache.set(db, cached);
+  }
+  return cached;
+}
+
+function buildTenantSelectSql(caps: SchemaCapabilities, alias = 't'): string {
+  const a = alias ? `${alias}.` : '';
+  return [
+    `${a}id as id`,
+    `${a}name as name`,
+    caps.hasTenantSlug ? `${a}slug as slug` : `${a}id as slug`,
+    caps.hasTenantPhone ? `${a}phone as phone` : `'' as phone`,
+    caps.hasTenantEmail ? `${a}email as email` : `'' as email`,
+    caps.hasTenantAddress ? `${a}address as address` : `'' as address`,
+    caps.hasTenantStatus ? `${a}status as status` : `'active' as status`,
+    caps.hasTenantCreatedAt ? `${a}created_at as created_at` : `'' as created_at`,
+  ].join(', ');
+}
+
+async function getSetting(
+  db: D1Database,
+  key: string,
+  defaultValue = '',
+  tenantId?: string,
+  capsOverride?: SchemaCapabilities
+): Promise<string> {
+  const caps = capsOverride || (await getSchemaCapabilities(db));
+  const tid = normalizeTenantId(tenantId, caps.defaultTenantId);
+
+  if (caps.hasTenantSettingsTable) {
+    const row = await db
+      .prepare('SELECT value FROM tenant_settings WHERE tenant_id = ? AND key = ?')
+      .bind(tid, key)
+      .first<{value: string}>();
+    if (row) return row.value;
+  }
+
+  if (caps.hasSettingsTable) {
+    if (caps.settingsHasTenantId) {
+      const scoped = await db
+        .prepare('SELECT value FROM settings WHERE key = ? AND tenant_id = ? LIMIT 1')
+        .bind(key, tid)
+        .first<{value: string}>();
+      if (scoped) return scoped.value;
+    }
+    if (tid === caps.defaultTenantId || !caps.settingsHasTenantId) {
+      const fallback = await db
+        .prepare('SELECT value FROM settings WHERE key = ? LIMIT 1')
+        .bind(key)
+        .first<{value: string}>();
+      if (fallback) return fallback.value;
+    }
   }
   return defaultValue;
 }
 
-async function setSetting(db: D1Database, key: string, value: string, tenantId = 1): Promise<void> {
-  await db
-    .prepare(
-      `INSERT INTO tenant_settings (tenant_id, key, value, updated_at)
-       VALUES (?, ?, ?, datetime('now'))
-       ON CONFLICT(tenant_id, key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-    )
-    .bind(tenantId, key, value)
-    .run();
-  if (tenantId === 1) {
+async function setSetting(
+  db: D1Database,
+  key: string,
+  value: string,
+  tenantId?: string,
+  capsOverride?: SchemaCapabilities
+): Promise<void> {
+  const caps = capsOverride || (await getSchemaCapabilities(db));
+  const tid = normalizeTenantId(tenantId, caps.defaultTenantId);
+
+  if (caps.hasTenantSettingsTable) {
     await db
       .prepare(
-        `INSERT INTO settings (key, value, updated_at, tenant_id)
-         VALUES (?, ?, datetime('now'), 1)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+        `INSERT INTO tenant_settings (tenant_id, key, value, updated_at)
+         VALUES (?, ?, ?, datetime('now'))
+         ON CONFLICT(tenant_id, key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
       )
-      .bind(key, value)
+      .bind(tid, key, value)
       .run();
+  }
+
+  if (caps.hasSettingsTable && (!caps.hasTenantSettingsTable || tid === caps.defaultTenantId)) {
+    if (caps.settingsHasTenantId) {
+      const upd = await db
+        .prepare(
+          caps.settingsHasUpdatedAt
+            ? `UPDATE settings SET value = ?, updated_at = datetime('now') WHERE key = ? AND tenant_id = ?`
+            : `UPDATE settings SET value = ? WHERE key = ? AND tenant_id = ?`
+        )
+        .bind(value, key, tid)
+        .run();
+      if (!upd.meta?.changes) {
+        const existingKey = await db
+          .prepare('SELECT tenant_id FROM settings WHERE key = ? LIMIT 1')
+          .bind(key)
+          .first<{tenant_id?: string | number | null}>();
+        if (existingKey && tid === caps.defaultTenantId) {
+          await db
+            .prepare(
+              caps.settingsHasUpdatedAt
+                ? `UPDATE settings SET value = ?, tenant_id = ?, updated_at = datetime('now') WHERE key = ?`
+                : `UPDATE settings SET value = ?, tenant_id = ? WHERE key = ?`
+            )
+            .bind(value, tid, key)
+            .run();
+        } else {
+          await db
+            .prepare(
+              caps.settingsHasUpdatedAt
+                ? `INSERT OR REPLACE INTO settings (key, value, updated_at, tenant_id) VALUES (?, ?, datetime('now'), ?)`
+                : `INSERT OR REPLACE INTO settings (key, value, tenant_id) VALUES (?, ?, ?)`
+            )
+            .bind(key, value, tid)
+            .run();
+        }
+      }
+    } else if (caps.settingsHasUpdatedAt) {
+      await db
+        .prepare(
+          `INSERT INTO settings (key, value, updated_at)
+           VALUES (?, ?, datetime('now'))
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+        )
+        .bind(key, value)
+        .run();
+    } else {
+      await db
+        .prepare(
+          `INSERT INTO settings (key, value)
+           VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+        )
+        .bind(key, value)
+        .run();
+    }
   }
 }
 
-async function getPlatformSetting(db: D1Database, key: string, defaultValue = ''): Promise<string> {
+async function getPlatformSetting(
+  db: D1Database,
+  key: string,
+  defaultValue = '',
+  capsOverride?: SchemaCapabilities
+): Promise<string> {
+  const caps = capsOverride || (await getSchemaCapabilities(db));
+  if (!caps.hasPlatformSettingsTable) return defaultValue;
   const row = await db
     .prepare('SELECT value FROM platform_settings WHERE key = ?')
     .bind(key)
@@ -335,7 +571,14 @@ async function getPlatformSetting(db: D1Database, key: string, defaultValue = ''
   return row ? row.value : defaultValue;
 }
 
-async function setPlatformSetting(db: D1Database, key: string, value: string): Promise<void> {
+async function setPlatformSetting(
+  db: D1Database,
+  key: string,
+  value: string,
+  capsOverride?: SchemaCapabilities
+): Promise<void> {
+  const caps = capsOverride || (await getSchemaCapabilities(db));
+  if (!caps.hasPlatformSettingsTable) return;
   await db
     .prepare(
       `INSERT INTO platform_settings (key, value, updated_at)
@@ -348,12 +591,15 @@ async function setPlatformSetting(db: D1Database, key: string, value: string): P
 
 async function seedTenantDefaultSettings(
   db: D1Database,
-  tenantId: number,
+  tenantId: string,
   tenantName: string,
   phone = '',
-  address = ''
+  address = '',
+  capsOverride?: SchemaCapabilities
 ): Promise<void> {
-  const currency = await getPlatformSetting(db, 'currency', 'EGP');
+  const caps = capsOverride || (await getSchemaCapabilities(db));
+  if (!caps.hasTenantSettingsTable) return;
+  const currency = await getPlatformSetting(db, 'currency', 'EGP', caps);
   const defaults: Array<[string, string]> = [
     ['center_name', tenantName],
     ['center_phone', phone],
@@ -378,13 +624,49 @@ async function seedTenantDefaultSettings(
 
 async function evaluateTenantSubscription(
   db: D1Database,
-  tenantId: number
+  tenantIdRaw: string,
+  capsOverride?: SchemaCapabilities
 ): Promise<TenantSubscriptionSummary> {
-  const [tenantRow, subRow, warningDaysStr, defaultPriceStr, currencyStr, instructions] = await Promise.all([
-    db
-      .prepare('SELECT id, name, slug, status FROM tenants WHERE id = ?')
+  const caps = capsOverride || (await getSchemaCapabilities(db));
+  const tenantId = normalizeTenantId(tenantIdRaw, caps.defaultTenantId);
+  const defaultInstructions =
+    'قم بتحويل قيمة الاشتراك عبر فودافون كاش أو إنستاباي ثم أرسل طلب التجديد مع رقم العملية ليتم التفعيل فوراً.';
+
+  let tenantStatus: 'active' | 'suspended' = 'active';
+  if (caps.hasTenantsTable && caps.hasTenantStatus) {
+    const tRow = await db
+      .prepare('SELECT status FROM tenants WHERE id = ?')
       .bind(tenantId)
-      .first<{id: number; name: string; slug: string; status: 'active' | 'suspended'}>(),
+      .first<{status?: string}>();
+    if (tRow?.status === 'suspended') {
+      tenantStatus = 'suspended';
+    }
+  }
+
+  // If the subscriptions table does not exist on the existing D1 database,
+  // keep the tenant operational without crashing or blocking login/API access.
+  if (!caps.hasSubscriptionsTable) {
+    const isBlocked = tenantStatus === 'suspended';
+    return {
+      id: null,
+      tenant_id: tenantId,
+      plan_name: 'standard',
+      status: isBlocked ? 'suspended' : 'active',
+      effective_status: isBlocked ? 'suspended' : 'active',
+      monthly_price: 300,
+      currency: 'EGP',
+      trial_ends_at: null,
+      current_period_start: null,
+      current_period_end: null,
+      days_remaining: isBlocked ? 0 : 365,
+      is_expiring_soon: false,
+      is_blocked: isBlocked,
+      tenant_status: tenantStatus,
+      renewal_instructions: defaultInstructions,
+    };
+  }
+
+  const [subRow, warningDaysStr, defaultPriceStr, currencyStr, instructions] = await Promise.all([
     db
       .prepare(
         `SELECT id, tenant_id, plan_name, status, monthly_price, currency, trial_ends_at,
@@ -397,7 +679,7 @@ async function evaluateTenantSubscription(
       .bind(tenantId)
       .first<{
         id: number;
-        tenant_id: number;
+        tenant_id: string | number;
         plan_name: string;
         status: 'trial' | 'active' | 'expired' | 'suspended';
         monthly_price: number;
@@ -406,19 +688,14 @@ async function evaluateTenantSubscription(
         current_period_start: string;
         current_period_end: string;
       }>(),
-    getPlatformSetting(db, 'expiry_warning_days', '3'),
-    getPlatformSetting(db, 'default_monthly_price', '300'),
-    getPlatformSetting(db, 'currency', 'EGP'),
-    getPlatformSetting(
-      db,
-      'renewal_instructions',
-      'قم بتحويل قيمة الاشتراك عبر فودافون كاش أو إنستاباي ثم أرسل طلب التجديد مع رقم العملية ليتم التفعيل فوراً.'
-    ),
+    getPlatformSetting(db, 'expiry_warning_days', '3', caps),
+    getPlatformSetting(db, 'default_monthly_price', '300', caps),
+    getPlatformSetting(db, 'currency', 'EGP', caps),
+    getPlatformSetting(db, 'renewal_instructions', defaultInstructions, caps),
   ]);
 
   const warningDays = Math.max(1, Math.floor(Number(warningDaysStr) || 3));
   const defaultPrice = parsePositiveNumber(defaultPriceStr, 300);
-  const tenantStatus: 'active' | 'suspended' = tenantRow?.status === 'suspended' ? 'suspended' : 'active';
 
   if (!subRow) {
     return {
@@ -496,7 +773,7 @@ async function nextD1Code(
 async function writeAuditLog(
   db: D1Database,
   params: {
-    tenantId?: number;
+    tenantId?: string;
     userId?: number | null;
     action: string;
     entityType: string;
@@ -505,13 +782,15 @@ async function writeAuditLog(
     ipAddress?: string;
   }
 ): Promise<void> {
+  const caps = await getSchemaCapabilities(db);
+  const tid = normalizeTenantId(params.tenantId, caps.defaultTenantId);
   await db
     .prepare(
       `INSERT INTO audit_logs (tenant_id, user_id, action, entity_type, entity_id, details_json, ip_address)
        VALUES (?, ?, ?, ?, ?, ?, ?)`
     )
     .bind(
-      params.tenantId ?? 1,
+      tid,
       params.userId ?? null,
       params.action,
       params.entityType,
@@ -522,62 +801,147 @@ async function writeAuditLog(
     .run();
 }
 
-async function createSession(db: D1Database, userId: number, tenantId: number): Promise<string> {
+async function createSession(db: D1Database, userId: number, tenantId: string): Promise<string> {
   const rawToken = randomHex(32);
   const tokenHash = await sha256Hex(rawToken);
   const expiresAt = new Date(Date.now() + 7 * 86400 * 1000).toISOString();
   await db
     .prepare('INSERT INTO sessions (token_hash, user_id, tenant_id, expires_at) VALUES (?, ?, ?, ?)')
-    .bind(tokenHash, userId, tenantId, expiresAt)
+    .bind(tokenHash, userId, String(tenantId), expiresAt)
     .run();
   return rawToken;
 }
 
-async function loadAuthUserById(db: D1Database, userId: number): Promise<AuthUser | null> {
+async function checkIsSuperAdmin(
+  db: D1Database,
+  userId: number,
+  role: string,
+  tenantId: string,
+  caps: SchemaCapabilities
+): Promise<boolean> {
+  if (caps.hasPlatformAdminsTable) {
+    const pa = await db
+      .prepare('SELECT 1 as ok FROM platform_admins WHERE user_id = ? AND is_active = 1 LIMIT 1')
+      .bind(userId)
+      .first<{ok: number}>();
+    return Boolean(pa?.ok);
+  }
+  // Fallback when platform_admins table is absent: primary active admin on the main tenant
+  if (role !== 'admin' || tenantId !== caps.defaultTenantId) return false;
+  const primary = await db
+    .prepare(`SELECT id FROM users WHERE tenant_id = ? AND role = 'admin' ORDER BY id ASC LIMIT 1`)
+    .bind(caps.defaultTenantId)
+    .first<{id: number}>();
+  return primary ? primary.id === userId : userId === 1;
+}
+
+async function loadAuthUserById(
+  db: D1Database,
+  userId: number,
+  capsOverride?: SchemaCapabilities
+): Promise<AuthUser | null> {
+  const caps = capsOverride || (await getSchemaCapabilities(db));
+  const tenantJoin = caps.hasTenantsTable ? 'LEFT JOIN tenants t ON t.id = u.tenant_id' : '';
+  const tenantCols = caps.hasTenantsTable
+    ? `COALESCE(t.name, 'Scan & Pay') as tenant_name, ${
+        caps.hasTenantSlug ? 'COALESCE(t.slug, u.tenant_id)' : 'u.tenant_id'
+      } as tenant_slug, ${caps.hasTenantStatus ? "COALESCE(t.status, 'active')" : "'active'"} as tenant_status`
+    : `'Scan & Pay' as tenant_name, u.tenant_id as tenant_slug, 'active' as tenant_status`;
+
   const row = await db
     .prepare(
       `SELECT u.id, u.username, u.full_name, u.phone, u.role, u.teacher_id, u.student_id, u.status,
-              u.tenant_id, t.name as tenant_name, t.slug as tenant_slug, t.status as tenant_status,
-              CASE WHEN pa.id IS NOT NULL AND pa.is_active = 1 THEN 1 ELSE 0 END as is_super_admin
+              u.tenant_id, ${tenantCols}
        FROM users u
-       JOIN tenants t ON t.id = u.tenant_id
-       LEFT JOIN platform_admins pa ON pa.user_id = u.id AND pa.is_active = 1
+       ${tenantJoin}
        WHERE u.id = ?`
     )
     .bind(userId)
-    .first<Omit<AuthUser, 'is_super_admin' | 'subscription'> & {is_super_admin: number}>();
+    .first<{
+      id: number;
+      username: string;
+      full_name: string;
+      phone: string;
+      role: Role;
+      teacher_id: number | null;
+      student_id: number | null;
+      status: string;
+      tenant_id: string | number | null;
+      tenant_name: string;
+      tenant_slug: string | number | null;
+      tenant_status: string;
+    }>();
+
   if (!row) return null;
-  const subscription = await evaluateTenantSubscription(db, row.tenant_id);
+  const tenantId = normalizeTenantId(row.tenant_id, caps.defaultTenantId);
+  const [isSuperAdmin, subscription] = await Promise.all([
+    checkIsSuperAdmin(db, row.id, row.role, tenantId, caps),
+    evaluateTenantSubscription(db, tenantId, caps),
+  ]);
+
   return {
-    ...row,
-    is_super_admin: Boolean(row.is_super_admin),
+    id: row.id,
+    username: row.username,
+    full_name: row.full_name,
+    phone: row.phone || '',
+    role: row.role,
+    teacher_id: row.teacher_id ?? null,
+    student_id: row.student_id ?? null,
+    status: row.status,
+    tenant_id: tenantId,
+    tenant_name: row.tenant_name || 'Scan & Pay',
+    tenant_slug: normalizeTenantId(row.tenant_slug, tenantId),
+    tenant_status: row.tenant_status === 'suspended' ? 'suspended' : 'active',
+    is_super_admin: isSuperAdmin,
     subscription,
   };
 }
 
 async function authenticate(
   request: Request,
-  db: D1Database
+  db: D1Database,
+  capsOverride?: SchemaCapabilities
 ): Promise<{user: AuthUser; tokenHash: string} | null> {
   const authHeader = request.headers.get('Authorization') || '';
   if (!authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
   if (!token) return null;
   const tokenHash = await sha256Hex(token);
+  const caps = capsOverride || (await getSchemaCapabilities(db));
+
+  const tenantJoin = caps.hasTenantsTable ? 'LEFT JOIN tenants t ON t.id = u.tenant_id' : '';
+  const tenantCols = caps.hasTenantsTable
+    ? `COALESCE(t.name, 'Scan & Pay') as tenant_name, ${
+        caps.hasTenantSlug ? 'COALESCE(t.slug, u.tenant_id)' : 'u.tenant_id'
+      } as tenant_slug, ${caps.hasTenantStatus ? "COALESCE(t.status, 'active')" : "'active'"} as tenant_status`
+    : `'Scan & Pay' as tenant_name, u.tenant_id as tenant_slug, 'active' as tenant_status`;
+
   const row = await db
     .prepare(
       `SELECT u.id, u.username, u.full_name, u.phone, u.role, u.teacher_id, u.student_id, u.status,
-              u.tenant_id, t.name as tenant_name, t.slug as tenant_slug, t.status as tenant_status,
-              CASE WHEN pa.id IS NOT NULL AND pa.is_active = 1 THEN 1 ELSE 0 END as is_super_admin,
-              s.expires_at
+              u.tenant_id, ${tenantCols}, s.expires_at, s.tenant_id as session_tenant_id
        FROM sessions s
        JOIN users u ON u.id = s.user_id
-       JOIN tenants t ON t.id = u.tenant_id
-       LEFT JOIN platform_admins pa ON pa.user_id = u.id AND pa.is_active = 1
-       WHERE s.token_hash = ? AND s.tenant_id = u.tenant_id`
+       ${tenantJoin}
+       WHERE s.token_hash = ?`
     )
     .bind(tokenHash)
-    .first<Omit<AuthUser, 'is_super_admin' | 'subscription'> & {is_super_admin: number; expires_at: string}>();
+    .first<{
+      id: number;
+      username: string;
+      full_name: string;
+      phone: string;
+      role: Role;
+      teacher_id: number | null;
+      student_id: number | null;
+      status: string;
+      tenant_id: string | number | null;
+      session_tenant_id: string | number | null;
+      tenant_name: string;
+      tenant_slug: string | number | null;
+      tenant_status: string;
+      expires_at: string;
+    }>();
 
   if (!row) return null;
   if (new Date(row.expires_at).getTime() < Date.now()) {
@@ -585,12 +949,34 @@ async function authenticate(
     return null;
   }
   if (row.status !== 'active') return null;
-  const {expires_at: _exp, is_super_admin, ...rest} = row;
-  const subscription = await evaluateTenantSubscription(db, rest.tenant_id);
+
+  const userTenantId = normalizeTenantId(row.tenant_id, caps.defaultTenantId);
+  if (row.session_tenant_id !== null && row.session_tenant_id !== undefined && String(row.session_tenant_id).trim() !== '') {
+    if (String(row.session_tenant_id).trim() !== userTenantId) {
+      return null;
+    }
+  }
+
+  const [isSuperAdmin, subscription] = await Promise.all([
+    checkIsSuperAdmin(db, row.id, row.role, userTenantId, caps),
+    evaluateTenantSubscription(db, userTenantId, caps),
+  ]);
+
   return {
     user: {
-      ...rest,
-      is_super_admin: Boolean(is_super_admin),
+      id: row.id,
+      username: row.username,
+      full_name: row.full_name,
+      phone: row.phone || '',
+      role: row.role,
+      teacher_id: row.teacher_id ?? null,
+      student_id: row.student_id ?? null,
+      status: row.status,
+      tenant_id: userTenantId,
+      tenant_name: row.tenant_name || 'Scan & Pay',
+      tenant_slug: normalizeTenantId(row.tenant_slug, userTenantId),
+      tenant_status: row.tenant_status === 'suspended' ? 'suspended' : 'active',
+      is_super_admin: isSuperAdmin,
       subscription,
     },
     tokenHash,
@@ -601,7 +987,7 @@ function hasRole(user: AuthUser, roles: Role[]): boolean {
   return roles.includes(user.role);
 }
 
-async function getStudentFullDetails(db: D1Database, studentId: number, tenantId: number) {
+async function getStudentFullDetails(db: D1Database, studentId: number, tenantId: string) {
   const student = await db
     .prepare(
       `SELECT id, student_code, qr_token, full_name, phone, parent_phone,
@@ -684,13 +1070,51 @@ async function getStudentFullDetails(db: D1Database, studentId: number, tenantId
 
 async function resolvePublicTenant(
   db: D1Database,
-  slugRaw: unknown
-): Promise<{id: number; name: string; slug: string; status: 'active' | 'suspended'} | null> {
-  const slug = cleanSlug(slugRaw) || 'default';
-  return db
-    .prepare('SELECT id, name, slug, status FROM tenants WHERE slug = ? LIMIT 1')
-    .bind(slug)
-    .first<{id: number; name: string; slug: string; status: 'active' | 'suspended'}>();
+  slugOrIdRaw: unknown,
+  capsOverride?: SchemaCapabilities
+): Promise<{id: string; name: string; slug: string; status: 'active' | 'suspended'} | null> {
+  const caps = capsOverride || (await getSchemaCapabilities(db));
+  const raw = typeof slugOrIdRaw === 'string' ? slugOrIdRaw.trim() : '';
+  const requested = !raw || raw.toLowerCase() === 'default' ? caps.defaultTenantId : raw;
+
+  if (!caps.hasTenantsTable) {
+    return {
+      id: caps.defaultTenantId,
+      name: 'Scan & Pay',
+      slug: caps.defaultTenantId,
+      status: 'active',
+    };
+  }
+
+  const fields = buildTenantSelectSql(caps, '');
+  let row: {id: string | number; name: string; slug: string | number; status: string} | null = null;
+
+  if (caps.hasTenantSlug) {
+    row = await db
+      .prepare(`SELECT ${fields} FROM tenants WHERE slug = ? OR id = ? LIMIT 1`)
+      .bind(raw || 'default', requested)
+      .first<{id: string | number; name: string; slug: string | number; status: string}>();
+  } else {
+    row = await db
+      .prepare(`SELECT ${fields} FROM tenants WHERE id = ? LIMIT 1`)
+      .bind(requested)
+      .first<{id: string | number; name: string; slug: string | number; status: string}>();
+  }
+
+  if (!row && (!raw || raw.toLowerCase() === 'default')) {
+    row = await db
+      .prepare(`SELECT ${fields} FROM tenants ORDER BY rowid ASC LIMIT 1`)
+      .first<{id: string | number; name: string; slug: string | number; status: string}>();
+  }
+
+  if (!row) return null;
+  const tid = normalizeTenantId(row.id, caps.defaultTenantId);
+  return {
+    id: tid,
+    name: row.name || 'Scan & Pay',
+    slug: normalizeTenantId(row.slug, tid),
+    status: row.status === 'suspended' ? 'suspended' : 'active',
+  };
 }
 
 // ============================================================================
@@ -709,22 +1133,24 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
   const ip = getClientIp(request);
 
   try {
+    const caps = await getSchemaCapabilities(db);
+
     // =======================================================================
     // 1. AUTHENTICATION & FIRST-RUN SETUP
     // =======================================================================
     if (path === '/auth/status' && method === 'GET') {
       const tenantSlug = url.searchParams.get('tenant') || 'default';
-      const targetTenant = (await resolvePublicTenant(db, tenantSlug)) || {
-        id: 1,
+      const targetTenant = (await resolvePublicTenant(db, tenantSlug, caps)) || {
+        id: caps.defaultTenantId,
         name: 'Scan & Pay',
-        slug: 'default',
+        slug: caps.defaultTenantId,
         status: 'active' as const,
       };
       const adminRow = await db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'admin'`).first<{c: number}>();
       const [rawCenterName, currencyLabel, regOpen] = await Promise.all([
-        getSetting(db, 'center_name', targetTenant.name || 'Scan & Pay', targetTenant.id),
-        getSetting(db, 'currency_label', 'ج.م', targetTenant.id),
-        getSetting(db, 'registration_open', '1', targetTenant.id),
+        getSetting(db, 'center_name', targetTenant.name || 'Scan & Pay', targetTenant.id, caps),
+        getSetting(db, 'currency_label', 'ج.م', targetTenant.id, caps),
+        getSetting(db, 'registration_open', '1', targetTenant.id, caps),
       ]);
       const centerName =
         !rawCenterName || /^(student\s+scan\s*&\s*pay|arqam|arqm|أرقام)$/i.test(rawCenterName.trim())
@@ -767,26 +1193,35 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const ins = await db
         .prepare(
           `INSERT INTO users (tenant_id, username, full_name, phone, password_hash, role, status)
-           VALUES (1, ?, ?, ?, ?, 'admin', 'active')`
+           VALUES (?, ?, ?, ?, ?, 'admin', 'active')`
         )
-        .bind(username, fullName, phone, hashed)
+        .bind(caps.defaultTenantId, username, fullName, phone, hashed)
         .run();
       const adminId = ins.meta.last_row_id;
 
-      // Grant initial owner Super Admin access automatically
-      await db
-        .prepare(`INSERT OR IGNORE INTO platform_admins (user_id, is_active) VALUES (?, 1)`)
-        .bind(adminId)
-        .run();
+      // Grant initial owner Super Admin access automatically if table exists
+      if (caps.hasPlatformAdminsTable) {
+        await db
+          .prepare(`INSERT OR IGNORE INTO platform_admins (user_id, is_active) VALUES (?, 1)`)
+          .bind(adminId)
+          .run();
+      }
 
       if (centerName) {
-        await Promise.all([
-          setSetting(db, 'center_name', centerName, 1),
-          db.prepare(`UPDATE tenants SET name = ?, updated_at = datetime('now') WHERE id = 1`).bind(centerName).run(),
-        ]);
+        await setSetting(db, 'center_name', centerName, caps.defaultTenantId, caps);
+        if (caps.hasTenantsTable) {
+          await db
+            .prepare(
+              caps.hasTenantUpdatedAt
+                ? `UPDATE tenants SET name = ?, updated_at = datetime('now') WHERE id = ?`
+                : `UPDATE tenants SET name = ? WHERE id = ?`
+            )
+            .bind(centerName, caps.defaultTenantId)
+            .run();
+        }
       }
       await writeAuditLog(db, {
-        tenantId: 1,
+        tenantId: caps.defaultTenantId,
         userId: adminId,
         action: 'ADMIN_INITIAL_SETUP',
         entityType: 'user',
@@ -795,8 +1230,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         ipAddress: ip,
       });
 
-      const token = await createSession(db, adminId, 1);
-      const user = await loadAuthUserById(db, adminId);
+      const token = await createSession(db, adminId, caps.defaultTenantId);
+      const user = await loadAuthUserById(db, adminId, caps);
       return json({token, user}, 201);
     }
 
@@ -819,17 +1254,25 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (envAdminPass && normalizedLower === 'admin' && password === envAdminPass) {
         let adminIdRow = await db
           .prepare(`SELECT id, tenant_id FROM users WHERE role = 'admin' ORDER BY id ASC LIMIT 1`)
-          .first<{id: number; tenant_id: number}>();
+          .first<{id: number; tenant_id: string | number}>();
         if (!adminIdRow) {
           const hashed = await hashPasswordWeb(envAdminPass);
           const ins = await db
-            .prepare(`INSERT INTO users (tenant_id, username, full_name, phone, password_hash, role, status) VALUES (1, 'admin', 'مدير النظام', '', ?, 'admin', 'active')`)
-            .bind(hashed)
+            .prepare(
+              `INSERT INTO users (tenant_id, username, full_name, phone, password_hash, role, status)
+               VALUES (?, 'admin', 'مدير النظام', '', ?, 'admin', 'active')`
+            )
+            .bind(caps.defaultTenantId, hashed)
             .run();
-          await db.prepare(`INSERT OR IGNORE INTO platform_admins (user_id, is_active) VALUES (?, 1)`).bind(ins.meta.last_row_id).run();
-          adminIdRow = {id: ins.meta.last_row_id, tenant_id: 1};
+          if (caps.hasPlatformAdminsTable) {
+            await db
+              .prepare(`INSERT OR IGNORE INTO platform_admins (user_id, is_active) VALUES (?, 1)`)
+              .bind(ins.meta.last_row_id)
+              .run();
+          }
+          adminIdRow = {id: ins.meta.last_row_id, tenant_id: caps.defaultTenantId};
         }
-        const adminUser = await loadAuthUserById(db, adminIdRow.id);
+        const adminUser = await loadAuthUserById(db, adminIdRow.id, caps);
         if (adminUser) {
           const token = await createSession(db, adminUser.id, adminUser.tenant_id);
           return json({token, user: adminUser});
@@ -873,7 +1316,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
 
       const userId = Number(matchedRow.id);
-      const authUser = await loadAuthUserById(db, userId);
+      const authUser = await loadAuthUserById(db, userId, caps);
       if (!authUser) {
         return json({error: 'تعذر تحميل بيانات الحساب والمؤسسة.'}, 500);
       }
@@ -936,9 +1379,10 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
              LIMIT 1`
           )
           .bind(upperCode, phone || '__no_phone__')
-          .first<{student_id: number; tenant_id: number; student_code: string; full_name: string; user_id: number}>();
+          .first<{student_id: number; tenant_id: string | number; student_code: string; full_name: string; user_id: number}>();
 
         if (studentRow) {
+          const rowTenantId = normalizeTenantId(studentRow.tenant_id, caps.defaultTenantId);
           const notifMsg = note
             ? `الطالب ${studentRow.full_name} (${studentRow.student_code}) طلب إعادة تعيين كلمة المرور. ملاحظة: ${note}`
             : `الطالب ${studentRow.full_name} (${studentRow.student_code}) طلب إعادة تعيين كلمة المرور.`;
@@ -947,10 +1391,10 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
               `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
                VALUES (?, 'admin', 'طلب إعادة تعيين كلمة مرور طالب', ?, 'password_reset', 'student', ?)`
             )
-            .bind(studentRow.tenant_id, notifMsg, studentRow.student_id)
+            .bind(rowTenantId, notifMsg, studentRow.student_id)
             .run();
           await writeAuditLog(db, {
-            tenantId: studentRow.tenant_id,
+            tenantId: rowTenantId,
             userId: null,
             action: 'PASSWORD_RESET_REQUESTED',
             entityType: 'student',
@@ -960,7 +1404,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           });
         } else {
           await writeAuditLog(db, {
-            tenantId: 1,
+            tenantId: caps.defaultTenantId,
             userId: null,
             action: 'PASSWORD_RESET_REQUEST_IGNORED',
             entityType: 'auth',
@@ -984,9 +1428,10 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
            LIMIT 1`
         )
         .bind(lowerUsername)
-        .first<{id: number; tenant_id: number; username: string; full_name: string; role: string}>();
+        .first<{id: number; tenant_id: string | number; username: string; full_name: string; role: string}>();
 
       if (staffRow) {
+        const rowTenantId = normalizeTenantId(staffRow.tenant_id, caps.defaultTenantId);
         const notifMsg = note
           ? `المستخدم ${staffRow.full_name} (${staffRow.username}) طلب إعادة تعيين كلمة المرور. ملاحظة: ${note}`
           : `المستخدم ${staffRow.full_name} (${staffRow.username}) طلب إعادة تعيين كلمة المرور.`;
@@ -995,10 +1440,10 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
             `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
              VALUES (?, 'admin', 'طلب إعادة تعيين كلمة مرور موظف/معلم', ?, 'password_reset', 'user', ?)`
           )
-          .bind(staffRow.tenant_id, notifMsg, staffRow.id)
+          .bind(rowTenantId, notifMsg, staffRow.id)
           .run();
         await writeAuditLog(db, {
-          tenantId: staffRow.tenant_id,
+          tenantId: rowTenantId,
           userId: null,
           action: 'PASSWORD_RESET_REQUESTED',
           entityType: 'user',
@@ -1008,7 +1453,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         });
       } else {
         await writeAuditLog(db, {
-          tenantId: 1,
+          tenantId: caps.defaultTenantId,
           userId: null,
           action: 'PASSWORD_RESET_REQUEST_IGNORED',
           entityType: 'auth',
@@ -1059,12 +1504,13 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         db
           .prepare(`SELECT id, tenant_id, username, status FROM users WHERE LOWER(username) = ? AND role = 'admin' LIMIT 1`)
           .bind(username)
-          .first<{id: number; tenant_id: number; username: string; status: string}>(),
+          .first<{id: number; tenant_id: string | number; username: string; status: string}>(),
       ]);
 
+      const adminTenantId = normalizeTenantId(adminUser?.tenant_id, caps.defaultTenantId);
       if (!keyValid || !adminUser || adminUser.status !== 'active') {
         await writeAuditLog(db, {
-          tenantId: adminUser?.tenant_id ?? 1,
+          tenantId: adminTenantId,
           userId: null,
           action: 'ADMIN_RECOVERY_FAILED',
           entityType: 'auth',
@@ -1084,7 +1530,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       ]);
 
       await writeAuditLog(db, {
-        tenantId: adminUser.tenant_id,
+        tenantId: adminTenantId,
         userId: adminUser.id,
         action: 'ADMIN_PASSWORD_RECOVERED',
         entityType: 'user',
@@ -1100,14 +1546,14 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     }
 
     // =======================================================================
-    // 2. PUBLIC STUDENT SELF-REGISTRATION (TENANT-SCOPED BY SLUG)
+    // 2. PUBLIC STUDENT SELF-REGISTRATION (TENANT-SCOPED BY ID OR SLUG)
     // =======================================================================
     if (path === '/public/registration-options' && method === 'GET') {
-      const targetTenant = await resolvePublicTenant(db, url.searchParams.get('tenant') || 'default');
+      const targetTenant = await resolvePublicTenant(db, url.searchParams.get('tenant') || 'default', caps);
       if (!targetTenant) {
         return json({error: 'المؤسسة غير موجودة.'}, 404);
       }
-      const subState = await evaluateTenantSubscription(db, targetTenant.id);
+      const subState = await evaluateTenantSubscription(db, targetTenant.id, caps);
       if (subState.is_blocked) {
         return json({
           registrationOpen: false,
@@ -1121,9 +1567,9 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         });
       }
       const [regOpen, centerName, currencyLabel, teachersRes, groupsRes] = await Promise.all([
-        getSetting(db, 'registration_open', '1', targetTenant.id),
-        getSetting(db, 'center_name', targetTenant.name, targetTenant.id),
-        getSetting(db, 'currency_label', 'ج.م', targetTenant.id),
+        getSetting(db, 'registration_open', '1', targetTenant.id, caps),
+        getSetting(db, 'center_name', targetTenant.name, targetTenant.id, caps),
+        getSetting(db, 'currency_label', 'ج.م', targetTenant.id, caps),
         db
           .prepare(`SELECT id, teacher_code, full_name, subject FROM teachers WHERE tenant_id = ? AND status = 'active' ORDER BY full_name ASC`)
           .bind(targetTenant.id)
@@ -1153,16 +1599,16 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
     if (path === '/public/register' && method === 'POST') {
       const body = await readJsonBody(request);
-      const targetTenant = await resolvePublicTenant(db, body.tenant_slug || url.searchParams.get('tenant') || 'default');
+      const targetTenant = await resolvePublicTenant(db, body.tenant_slug || url.searchParams.get('tenant') || 'default', caps);
       if (!targetTenant) {
         return json({error: 'المؤسسة المحددة غير موجودة.'}, 404);
       }
       const pubTenantId = targetTenant.id;
-      const subState = await evaluateTenantSubscription(db, pubTenantId);
+      const subState = await evaluateTenantSubscription(db, pubTenantId, caps);
       if (subState.is_blocked) {
         return json({error: 'عذراً، التسجيل متوقف مؤقتاً لهذه المؤسسة حتى يتم تجديد الاشتراك.'}, 402);
       }
-      if ((await getSetting(db, 'registration_open', '1', pubTenantId)) !== '1') {
+      if ((await getSetting(db, 'registration_open', '1', pubTenantId, caps)) !== '1') {
         return json({error: 'التسجيل الذاتي مغلق حالياً من قبل الإدارة.'}, 403);
       }
       const fullName = cleanText(body.full_name, 140);
@@ -1210,10 +1656,10 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const existingPhone = await db
         .prepare('SELECT id, student_code, status, tenant_id FROM students WHERE phone = ?')
         .bind(phone)
-        .first<{id: number; student_code: string; status: string; tenant_id: number}>();
+        .first<{id: number; student_code: string; status: string; tenant_id: string | number}>();
       if (existingPhone) {
         const msg =
-          existingPhone.tenant_id === pubTenantId
+          normalizeTenantId(existingPhone.tenant_id, caps.defaultTenantId) === pubTenantId
             ? existingPhone.status === 'pending'
               ? `لديك طلب تسجيل سابق قيد المراجعة بكود ${existingPhone.student_code}.`
               : `رقم الهاتف مسجل بالفعل في النظام بكود ${existingPhone.student_code}.`
@@ -1280,7 +1726,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     // =======================================================================
     // AUTHENTICATED ENDPOINTS GUARD (SERVER-DERIVED tenant_id)
     // =======================================================================
-    const auth = await authenticate(request, db);
+    const auth = await authenticate(request, db, caps);
     if (!auth) {
       return json({error: 'يرجى تسجيل الدخول أولاً.'}, 401);
     }
@@ -1294,8 +1740,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
     if (path === '/auth/me' && method === 'GET') {
       const [centerName, currencyLabel] = await Promise.all([
-        getSetting(db, 'center_name', user.tenant_name || 'Scan & Pay', tenantId),
-        getSetting(db, 'currency_label', 'ج.م', tenantId),
+        getSetting(db, 'center_name', user.tenant_name || 'Scan & Pay', tenantId, caps),
+        getSetting(db, 'currency_label', 'ج.م', tenantId, caps),
       ]);
       return json({user, centerName, currencyLabel});
     }
@@ -1304,26 +1750,53 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     // TENANT SUBSCRIPTION STATUS & MANUAL RENEWAL (ALLOWED EVEN WHEN EXPIRED)
     // =======================================================================
     if (path === '/tenant/subscription' && method === 'GET') {
+      const tenantFields = buildTenantSelectSql(caps, '');
       const [tenantRow, subscription, paymentsRes] = await Promise.all([
-        db
-          .prepare('SELECT id, name, slug, phone, email, address, status, created_at FROM tenants WHERE id = ?')
-          .bind(tenantId)
-          .first(),
-        evaluateTenantSubscription(db, tenantId),
-        db
-          .prepare(
-            `SELECT sp.*, u1.full_name as submitted_by_name, u2.full_name as reviewed_by_name
-             FROM subscription_payments sp
-             LEFT JOIN users u1 ON u1.id = sp.submitted_by
-             LEFT JOIN users u2 ON u2.id = sp.reviewed_by
-             WHERE sp.tenant_id = ?
-             ORDER BY sp.created_at DESC LIMIT 50`
-          )
-          .bind(tenantId)
-          .all(),
+        caps.hasTenantsTable
+          ? db.prepare(`SELECT ${tenantFields} FROM tenants WHERE id = ?`).bind(tenantId).first<Record<string, unknown>>()
+          : Promise.resolve({
+              id: tenantId,
+              name: user.tenant_name,
+              slug: user.tenant_slug,
+              phone: '',
+              email: '',
+              address: '',
+              status: user.tenant_status,
+              created_at: '',
+            }),
+        evaluateTenantSubscription(db, tenantId, caps),
+        caps.hasSubscriptionPaymentsTable
+          ? db
+              .prepare(
+                `SELECT sp.*, u1.full_name as submitted_by_name, u2.full_name as reviewed_by_name
+                 FROM subscription_payments sp
+                 LEFT JOIN users u1 ON u1.id = sp.submitted_by
+                 LEFT JOIN users u2 ON u2.id = sp.reviewed_by
+                 WHERE sp.tenant_id = ?
+                 ORDER BY sp.created_at DESC LIMIT 50`
+              )
+              .bind(tenantId)
+              .all()
+          : Promise.resolve({results: []}),
       ]);
+      const normalizedTenant = tenantRow
+        ? {
+            ...tenantRow,
+            id: normalizeTenantId(tenantRow.id, tenantId),
+            slug: normalizeTenantId(tenantRow.slug, tenantId),
+          }
+        : {
+            id: tenantId,
+            name: user.tenant_name,
+            slug: user.tenant_slug,
+            phone: '',
+            email: '',
+            address: '',
+            status: user.tenant_status,
+            created_at: '',
+          };
       return json({
-        tenant: tenantRow,
+        tenant: normalizedTenant,
         subscription,
         payments: paymentsRes.results,
       });
@@ -1333,8 +1806,11 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (!hasRole(user, ['admin'])) {
         return json({error: 'إرسال طلبات تجديد الاشتراك متاح لمدير المؤسسة فقط.'}, 403);
       }
+      if (!caps.hasSubscriptionPaymentsTable) {
+        return json({error: 'جداول اشتراكات المنصة غير مفعلة بعد في قاعدة البيانات الحالية.'}, 503);
+      }
       const body = await readJsonBody(request);
-      const subscription = await evaluateTenantSubscription(db, tenantId);
+      const subscription = await evaluateTenantSubscription(db, tenantId, caps);
       const periodMonths = Math.max(1, Math.min(24, Math.floor(Number(body.period_months) || 1)));
       const amount = parsePositiveNumber(body.amount, subscription.monthly_price * periodMonths);
       const paymentMethod = cleanText(body.payment_method || 'vodafone_cash', 60) || 'vodafone_cash';
@@ -1368,11 +1844,12 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       await db
         .prepare(
           `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
-           VALUES (1, 'admin', 'طلب تجديد اشتراك مؤسسة', ?, 'subscription_renewal', 'tenant', ?)`
+           VALUES (?, 'admin', 'طلب تجديد اشتراك مؤسسة', ?, 'subscription_renewal', 'tenant', ?)`
         )
         .bind(
-          `قدّمت مؤسسة "${user.tenant_name}" طلب تجديد لمدة ${periodMonths} شهر بمبلغ ${amount} ${subscription.currency}.`,
-          tenantId
+          caps.defaultTenantId,
+          `قدّمت مؤسسة "${user.tenant_name}" (${tenantId}) طلب تجديد لمدة ${periodMonths} شهر بمبلغ ${amount} ${subscription.currency}.`,
+          ins.meta.last_row_id
         )
         .run();
 
@@ -1398,7 +1875,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
     // =======================================================================
     // SUPER ADMIN PLATFORM MANAGEMENT (/api/super-admin/*)
-    // Strictly guarded by platform_admins verification (never bypassed)
+    // Strictly guarded by server-side Super Admin verification (never bypassed)
     // =======================================================================
     let m: RegExpMatchArray | null;
     if (path.startsWith('/super-admin')) {
@@ -1407,37 +1884,57 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
 
       if (path === '/super-admin/overview' && method === 'GET') {
+        const tenantFields = buildTenantSelectSql(caps, '');
+        const pendingTenantSlugExpr = caps.hasTenantSlug ? 't.slug' : 't.id';
         const [tenantsRes, usersCount, studentsCount, revRow, pendingPaysRes, defaultPrice, trialDays, warningDays, currency, instructions] =
           await Promise.all([
-            db.prepare('SELECT id, name, slug, phone, email, status, created_at FROM tenants ORDER BY id ASC').all<{
-              id: number;
-              name: string;
-              slug: string;
-              phone: string;
-              email: string;
-              status: 'active' | 'suspended';
-              created_at: string;
-            }>(),
+            caps.hasTenantsTable
+              ? db.prepare(`SELECT ${tenantFields} FROM tenants ORDER BY rowid ASC`).all<{
+                  id: string | number;
+                  name: string;
+                  slug: string | number;
+                  phone: string;
+                  email: string;
+                  status: 'active' | 'suspended';
+                  created_at: string;
+                }>()
+              : Promise.resolve({
+                  results: [
+                    {
+                      id: caps.defaultTenantId,
+                      name: user.tenant_name,
+                      slug: caps.defaultTenantId,
+                      phone: '',
+                      email: '',
+                      status: 'active' as const,
+                      created_at: '',
+                    },
+                  ],
+                }),
             db.prepare('SELECT COUNT(*) as c FROM users').first<{c: number}>(),
             db.prepare(`SELECT COUNT(*) as c FROM students WHERE status != 'archived'`).first<{c: number}>(),
-            db
-              .prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM subscription_payments WHERE status = 'approved'`)
-              .first<{total: number}>(),
-            db
-              .prepare(
-                `SELECT sp.*, t.name as tenant_name, t.slug as tenant_slug, u.full_name as submitted_by_name
-                 FROM subscription_payments sp
-                 JOIN tenants t ON t.id = sp.tenant_id
-                 LEFT JOIN users u ON u.id = sp.submitted_by
-                 WHERE sp.status = 'pending_review'
-                 ORDER BY sp.created_at DESC LIMIT 20`
-              )
-              .all(),
-            getPlatformSetting(db, 'default_monthly_price', '300'),
-            getPlatformSetting(db, 'trial_days', '7'),
-            getPlatformSetting(db, 'expiry_warning_days', '3'),
-            getPlatformSetting(db, 'currency', 'EGP'),
-            getPlatformSetting(db, 'renewal_instructions', ''),
+            caps.hasSubscriptionPaymentsTable
+              ? db
+                  .prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM subscription_payments WHERE status = 'approved'`)
+                  .first<{total: number}>()
+              : Promise.resolve({total: 0}),
+            caps.hasSubscriptionPaymentsTable
+              ? db
+                  .prepare(
+                    `SELECT sp.*, t.name as tenant_name, ${pendingTenantSlugExpr} as tenant_slug, u.full_name as submitted_by_name
+                     FROM subscription_payments sp
+                     JOIN tenants t ON t.id = sp.tenant_id
+                     LEFT JOIN users u ON u.id = sp.submitted_by
+                     WHERE sp.status = 'pending_review'
+                     ORDER BY sp.created_at DESC LIMIT 20`
+                  )
+                  .all()
+              : Promise.resolve({results: []}),
+            getPlatformSetting(db, 'default_monthly_price', '300', caps),
+            getPlatformSetting(db, 'trial_days', '7', caps),
+            getPlatformSetting(db, 'expiry_warning_days', '3', caps),
+            getPlatformSetting(db, 'currency', 'EGP', caps),
+            getPlatformSetting(db, 'renewal_instructions', '', caps),
           ]);
 
         let activeTenants = 0;
@@ -1447,7 +1944,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         const expiringSoonTenants: Array<Record<string, unknown>> = [];
 
         for (const t of tenantsRes.results) {
-          const sub = await evaluateTenantSubscription(db, t.id);
+          const tid = normalizeTenantId(t.id, caps.defaultTenantId);
+          const sub = await evaluateTenantSubscription(db, tid, caps);
           if (sub.effective_status === 'active') activeTenants++;
           else if (sub.effective_status === 'trial') trialTenants++;
           else if (sub.effective_status === 'suspended') suspendedTenants++;
@@ -1455,10 +1953,10 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
           if (sub.is_expiring_soon || sub.is_blocked) {
             expiringSoonTenants.push({
-              id: t.id,
+              id: tid,
               name: t.name,
-              slug: t.slug,
-              phone: t.phone,
+              slug: normalizeTenantId(t.slug, tid),
+              phone: t.phone || '',
               effective_status: sub.effective_status,
               days_remaining: sub.days_remaining,
               current_period_end: sub.status === 'trial' && sub.trial_ends_at ? sub.trial_ends_at : sub.current_period_end,
@@ -1491,25 +1989,28 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
 
       if (path === '/super-admin/pricing' && method === 'PUT') {
+        if (!caps.hasPlatformSettingsTable) {
+          return json({error: 'جدول إعدادات المنصة غير متوفر في قاعدة البيانات الحالية.'}, 503);
+        }
         const body = await readJsonBody(request);
         if (body.default_monthly_price !== undefined) {
           const price = parsePositiveNumber(body.default_monthly_price, 300);
           if (price <= 0) return json({error: 'سعر الاشتراك الشهري يجب أن يكون أكبر من صفر.'}, 400);
-          await setPlatformSetting(db, 'default_monthly_price', String(price));
+          await setPlatformSetting(db, 'default_monthly_price', String(price), caps);
         }
         if (body.trial_days !== undefined) {
           const days = Math.max(1, Math.min(90, Math.floor(Number(body.trial_days) || 7)));
-          await setPlatformSetting(db, 'trial_days', String(days));
+          await setPlatformSetting(db, 'trial_days', String(days), caps);
         }
         if (body.expiry_warning_days !== undefined) {
           const wDays = Math.max(1, Math.min(30, Math.floor(Number(body.expiry_warning_days) || 3)));
-          await setPlatformSetting(db, 'expiry_warning_days', String(wDays));
+          await setPlatformSetting(db, 'expiry_warning_days', String(wDays), caps);
         }
         if (body.renewal_instructions !== undefined) {
-          await setPlatformSetting(db, 'renewal_instructions', cleanText(body.renewal_instructions, 500));
+          await setPlatformSetting(db, 'renewal_instructions', cleanText(body.renewal_instructions, 500), caps);
         }
         await writeAuditLog(db, {
-          tenantId: 1,
+          tenantId: caps.defaultTenantId,
           userId: user.id,
           action: 'SUPER_ADMIN_UPDATE_PRICING',
           entityType: 'platform_settings',
@@ -1520,9 +2021,13 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
 
       if (path === '/super-admin/tenants' && method === 'GET') {
+        if (!caps.hasTenantsTable) {
+          return json({tenants: []});
+        }
+        const tenantFields = buildTenantSelectSql(caps, 't');
         const rows = await db
           .prepare(
-            `SELECT t.*,
+            `SELECT ${tenantFields},
                     (SELECT COUNT(*) FROM users u WHERE u.tenant_id = t.id) as user_count,
                     (SELECT COUNT(*) FROM students s WHERE s.tenant_id = t.id AND s.status != 'archived') as student_count,
                     (SELECT COUNT(*) FROM teachers tc WHERE tc.tenant_id = t.id AND tc.status = 'active') as teacher_count,
@@ -1530,20 +2035,28 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
                     (SELECT u.full_name FROM users u WHERE u.tenant_id = t.id AND u.role = 'admin' ORDER BY u.id ASC LIMIT 1) as admin_name,
                     (SELECT u.username FROM users u WHERE u.tenant_id = t.id AND u.role = 'admin' ORDER BY u.id ASC LIMIT 1) as admin_username
              FROM tenants t
-             ORDER BY t.id DESC`
+             ORDER BY t.rowid DESC`
           )
           .all<Record<string, unknown>>();
 
         const enriched = await Promise.all(
-          rows.results.map(async (t) => ({
-            ...t,
-            subscription: await evaluateTenantSubscription(db, Number(t.id)),
-          }))
+          rows.results.map(async (t) => {
+            const tid = normalizeTenantId(t.id, caps.defaultTenantId);
+            return {
+              ...t,
+              id: tid,
+              slug: normalizeTenantId(t.slug, tid),
+              subscription: await evaluateTenantSubscription(db, tid, caps),
+            };
+          })
         );
         return json({tenants: enriched});
       }
 
       if (path === '/super-admin/tenants' && method === 'POST') {
+        if (!caps.hasTenantsTable) {
+          return json({error: 'جدول المؤسسات (tenants) غير متوفر في قاعدة البيانات الحالية.'}, 503);
+        }
         const body = await readJsonBody(request);
         const name = cleanText(body.name, 140);
         const slugInput = cleanSlug(body.slug || name);
@@ -1561,7 +2074,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         const periodMonths = Math.max(1, Math.min(36, Math.floor(Number(body.period_months) || 1)));
 
         if (name.length < 2) return json({error: 'يرجى إدخال اسم المؤسسة (حرفان على الأقل).'}, 400);
-        if (!/^[a-z0-9-]{2,60}$/.test(slug)) {
+        if (!/^[a-z0-9_-]{2,60}$/.test(slug)) {
           return json({error: 'معرّف الرابط (Slug) يجب أن يحتوي على أحرف إنجليزية صغيرة وأرقام وشرطة فقط.'}, 400);
         }
         if (adminFullName.length < 3) return json({error: 'يرجى إدخال اسم مدير المؤسسة (3 أحرف على الأقل).'}, 400);
@@ -1573,13 +2086,15 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         }
 
         const [dupSlug, dupUser, defaultPriceStr, trialDaysStr, currency] = await Promise.all([
-          db.prepare('SELECT id FROM tenants WHERE slug = ?').bind(slug).first(),
+          caps.hasTenantSlug
+            ? db.prepare('SELECT id FROM tenants WHERE slug = ? OR id = ?').bind(slug, slug).first()
+            : db.prepare('SELECT id FROM tenants WHERE id = ?').bind(slug).first(),
           db.prepare('SELECT id FROM users WHERE LOWER(username) = ?').bind(adminUsername).first(),
-          getPlatformSetting(db, 'default_monthly_price', '300'),
-          getPlatformSetting(db, 'trial_days', '7'),
-          getPlatformSetting(db, 'currency', 'EGP'),
+          getPlatformSetting(db, 'default_monthly_price', '300', caps),
+          getPlatformSetting(db, 'trial_days', '7', caps),
+          getPlatformSetting(db, 'currency', 'EGP', caps),
         ]);
-        if (dupSlug) return json({error: 'معرّف المؤسسة (Slug) مستخدم بالفعل، يرجى اختيار معرّف آخر.'}, 409);
+        if (dupSlug) return json({error: 'معرّف المؤسسة مستخدم بالفعل، يرجى اختيار معرّف آخر.'}, 409);
         if (dupUser) return json({error: 'اسم مستخدم المدير مستخدم بالفعل في المنصة.'}, 409);
 
         const monthlyPrice =
@@ -1588,14 +2103,45 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
             : parsePositiveNumber(defaultPriceStr, 300);
         const trialDays = Math.max(1, Math.floor(Number(body.trial_days || trialDaysStr) || 7));
 
+        const insertCols: string[] = [];
+        const insertVals: unknown[] = [];
+        let newTenantId = slug;
+
+        if (caps.tenantsIdIsText) {
+          insertCols.push('id');
+          insertVals.push(newTenantId);
+        }
+        insertCols.push('name');
+        insertVals.push(name);
+        if (caps.hasTenantSlug) {
+          insertCols.push('slug');
+          insertVals.push(slug);
+        }
+        if (caps.hasTenantPhone) {
+          insertCols.push('phone');
+          insertVals.push(phone);
+        }
+        if (caps.hasTenantEmail) {
+          insertCols.push('email');
+          insertVals.push(email);
+        }
+        if (caps.hasTenantAddress) {
+          insertCols.push('address');
+          insertVals.push(address);
+        }
+        if (caps.hasTenantStatus) {
+          insertCols.push('status');
+          insertVals.push('active');
+        }
+
+        const placeholders = insertCols.map(() => '?').join(', ');
         const tIns = await db
-          .prepare(
-            `INSERT INTO tenants (name, slug, phone, email, address, status)
-             VALUES (?, ?, ?, ?, ?, 'active')`
-          )
-          .bind(name, slug, phone, email, address)
+          .prepare(`INSERT INTO tenants (${insertCols.join(', ')}) VALUES (${placeholders})`)
+          .bind(...insertVals)
           .run();
-        const newTenantId = Number(tIns.meta.last_row_id);
+        if (!caps.tenantsIdIsText) {
+          newTenantId = String(tIns.meta.last_row_id);
+        }
 
         const passHash = await hashPasswordWeb(adminPassword);
         const uIns = await db
@@ -1607,37 +2153,39 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           .run();
         const newAdminId = Number(uIns.meta.last_row_id);
 
-        const now = new Date();
-        const periodStart = toSqliteUtc(now);
-        const endDate =
-          planMode === 'active' ? addMonthsToDate(now, periodMonths) : addDaysToDate(now, trialDays);
-        const periodEnd = toSqliteUtc(endDate);
-        const trialEndsAt = planMode === 'trial' ? periodEnd : null;
+        if (caps.hasSubscriptionsTable) {
+          const now = new Date();
+          const periodStart = toSqliteUtc(now);
+          const endDate =
+            planMode === 'active' ? addMonthsToDate(now, periodMonths) : addDaysToDate(now, trialDays);
+          const periodEnd = toSqliteUtc(endDate);
+          const trialEndsAt = planMode === 'trial' ? periodEnd : null;
 
-        await db
-          .prepare(
-            `INSERT INTO subscriptions (
-              tenant_id, plan_name, status, monthly_price, currency,
-              trial_ends_at, current_period_start, current_period_end, notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          )
-          .bind(
-            newTenantId,
-            planMode === 'active' ? 'monthly' : 'trial_7d',
-            planMode,
-            monthlyPrice,
-            currency || 'EGP',
-            trialEndsAt,
-            periodStart,
-            periodEnd,
-            planMode === 'active' ? 'تم الإنشاء باشتراك مفعل' : `فترة تجريبية مجانية (${trialDays} أيام)`
-          )
-          .run();
+          await db
+            .prepare(
+              `INSERT INTO subscriptions (
+                tenant_id, plan_name, status, monthly_price, currency,
+                trial_ends_at, current_period_start, current_period_end, notes
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .bind(
+              newTenantId,
+              planMode === 'active' ? 'monthly' : 'trial_7d',
+              planMode,
+              monthlyPrice,
+              currency || 'EGP',
+              trialEndsAt,
+              periodStart,
+              periodEnd,
+              planMode === 'active' ? 'تم الإنشاء باشتراك مفعل' : `فترة تجريبية مجانية (${trialDays} أيام)`
+            )
+            .run();
+        }
 
-        await seedTenantDefaultSettings(db, newTenantId, name, phone, address);
+        await seedTenantDefaultSettings(db, newTenantId, name, phone, address, caps);
 
         await writeAuditLog(db, {
-          tenantId: 1,
+          tenantId: caps.defaultTenantId,
           userId: user.id,
           action: 'SUPER_ADMIN_CREATE_TENANT',
           entityType: 'tenant',
@@ -1646,10 +2194,10 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           ipAddress: ip,
         });
 
-        const subscription = await evaluateTenantSubscription(db, newTenantId);
+        const subscription = await evaluateTenantSubscription(db, newTenantId, caps);
         return json(
           {
-            tenant: {id: newTenantId, name, slug, phone, email, address, status: 'active'},
+            tenant: {id: newTenantId, name, slug: caps.hasTenantSlug ? slug : newTenantId, phone, email, address, status: 'active'},
             admin: {id: newAdminId, username: adminUsername, full_name: adminFullName},
             subscription,
             message: `تم إنشاء مؤسسة "${name}" وحساب المدير بنجاح.`,
@@ -1658,24 +2206,34 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         );
       }
 
-      if ((m = path.match(/^\/super-admin\/tenants\/(\d+)$/)) && method === 'GET') {
-        const targetTenantId = Number(m[1]);
-        const tenantRow = await db.prepare('SELECT * FROM tenants WHERE id = ?').bind(targetTenantId).first();
+      if ((m = path.match(/^\/super-admin\/tenants\/([^/]+)$/)) && method === 'GET') {
+        const targetTenantId = decodeURIComponent(m[1]).trim();
+        if (!caps.hasTenantsTable) return json({error: 'المؤسسة غير موجودة.'}, 404);
+        const tenantFields = buildTenantSelectSql(caps, '');
+        const tenantRow = await db
+          .prepare(`SELECT ${tenantFields} FROM tenants WHERE id = ?`)
+          .bind(targetTenantId)
+          .first<Record<string, unknown>>();
         if (!tenantRow) return json({error: 'المؤسسة غير موجودة.'}, 404);
 
+        const usersQuery = caps.hasPlatformAdminsTable
+          ? `SELECT u.id, u.username, u.full_name, u.phone, u.role, u.status, u.created_at,
+                    CASE WHEN pa.id IS NOT NULL AND pa.is_active = 1 THEN 1 ELSE 0 END as is_super_admin
+             FROM users u
+             LEFT JOIN platform_admins pa ON pa.user_id = u.id AND pa.is_active = 1
+             WHERE u.tenant_id = ? AND u.role != 'student'
+             ORDER BY CASE WHEN u.role = 'admin' THEN 0 ELSE 1 END, u.id ASC`
+          : `SELECT u.id, u.username, u.full_name, u.phone, u.role, u.status, u.created_at,
+                    CASE WHEN u.tenant_id = ? AND u.role = 'admin' AND u.id = 1 THEN 1 ELSE 0 END as is_super_admin
+             FROM users u
+             WHERE u.tenant_id = ? AND u.role != 'student'
+             ORDER BY CASE WHEN u.role = 'admin' THEN 0 ELSE 1 END, u.id ASC`;
+
         const [subscription, usersRes, countsRow, paymentsRes] = await Promise.all([
-          evaluateTenantSubscription(db, targetTenantId),
-          db
-            .prepare(
-              `SELECT u.id, u.username, u.full_name, u.phone, u.role, u.status, u.created_at,
-                      CASE WHEN pa.id IS NOT NULL AND pa.is_active = 1 THEN 1 ELSE 0 END as is_super_admin
-               FROM users u
-               LEFT JOIN platform_admins pa ON pa.user_id = u.id AND pa.is_active = 1
-               WHERE u.tenant_id = ? AND u.role != 'student'
-               ORDER BY CASE WHEN u.role = 'admin' THEN 0 ELSE 1 END, u.id ASC`
-            )
-            .bind(targetTenantId)
-            .all(),
+          evaluateTenantSubscription(db, targetTenantId, caps),
+          caps.hasPlatformAdminsTable
+            ? db.prepare(usersQuery).bind(targetTenantId).all()
+            : db.prepare(usersQuery).bind(caps.defaultTenantId, targetTenantId).all(),
           db
             .prepare(
               `SELECT
@@ -1686,21 +2244,27 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
             )
             .bind(targetTenantId, targetTenantId, targetTenantId, targetTenantId)
             .first(),
-          db
-            .prepare(
-              `SELECT sp.*, u1.full_name as submitted_by_name, u2.full_name as reviewed_by_name
-               FROM subscription_payments sp
-               LEFT JOIN users u1 ON u1.id = sp.submitted_by
-               LEFT JOIN users u2 ON u2.id = sp.reviewed_by
-               WHERE sp.tenant_id = ?
-               ORDER BY sp.created_at DESC LIMIT 50`
-            )
-            .bind(targetTenantId)
-            .all(),
+          caps.hasSubscriptionPaymentsTable
+            ? db
+                .prepare(
+                  `SELECT sp.*, u1.full_name as submitted_by_name, u2.full_name as reviewed_by_name
+                   FROM subscription_payments sp
+                   LEFT JOIN users u1 ON u1.id = sp.submitted_by
+                   LEFT JOIN users u2 ON u2.id = sp.reviewed_by
+                   WHERE sp.tenant_id = ?
+                   ORDER BY sp.created_at DESC LIMIT 50`
+                )
+                .bind(targetTenantId)
+                .all()
+            : Promise.resolve({results: []}),
         ]);
 
         return json({
-          tenant: tenantRow,
+          tenant: {
+            ...tenantRow,
+            id: normalizeTenantId(tenantRow.id, targetTenantId),
+            slug: normalizeTenantId(tenantRow.slug, targetTenantId),
+          },
           subscription,
           users: usersRes.results,
           counts: countsRow,
@@ -1708,28 +2272,33 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         });
       }
 
-      if ((m = path.match(/^\/super-admin\/tenants\/(\d+)$/)) && method === 'PUT') {
-        const targetTenantId = Number(m[1]);
+      if ((m = path.match(/^\/super-admin\/tenants\/([^/]+)$/)) && method === 'PUT') {
+        const targetTenantId = decodeURIComponent(m[1]).trim();
+        if (!caps.hasTenantsTable) return json({error: 'المؤسسة غير موجودة.'}, 404);
+        const tenantFields = buildTenantSelectSql(caps, '');
         const existing = await db
-          .prepare('SELECT * FROM tenants WHERE id = ?')
+          .prepare(`SELECT ${tenantFields} FROM tenants WHERE id = ?`)
           .bind(targetTenantId)
-          .first<{id: number; name: string; slug: string; phone: string; email: string; address: string; status: string}>();
+          .first<{id: string | number; name: string; slug: string | number; phone: string; email: string; address: string; status: string}>();
         if (!existing) return json({error: 'المؤسسة غير موجودة.'}, 404);
 
         const body = await readJsonBody(request);
         const name = cleanText(body.name ?? existing.name, 140);
-        const slug = body.slug !== undefined ? cleanSlug(body.slug) : existing.slug;
-        const phone = body.phone !== undefined ? normalizePhone(body.phone) : existing.phone;
-        const email = body.email !== undefined ? cleanText(body.email, 140) : existing.email;
-        const address = body.address !== undefined ? cleanText(body.address, 240) : existing.address;
-        const status = body.status === 'suspended' ? 'suspended' : body.status === 'active' ? 'active' : existing.status;
+        const existingSlug = normalizeTenantId(existing.slug, targetTenantId);
+        const slug = body.slug !== undefined ? cleanSlug(body.slug) : existingSlug;
+        const phone = body.phone !== undefined ? normalizePhone(body.phone) : existing.phone || '';
+        const email = body.email !== undefined ? cleanText(body.email, 140) : existing.email || '';
+        const address = body.address !== undefined ? cleanText(body.address, 240) : existing.address || '';
+        const status = body.status === 'suspended' ? 'suspended' : body.status === 'active' ? 'active' : existing.status || 'active';
 
         if (name.length < 2) return json({error: 'اسم المؤسسة غير صالح.'}, 400);
-        if (!slug || !/^[a-z0-9-]{2,60}$/.test(slug)) return json({error: 'معرّف الرابط (Slug) غير صالح.'}, 400);
+        if (caps.hasTenantSlug && (!slug || !/^[a-z0-9_-]{2,60}$/.test(slug))) {
+          return json({error: 'معرّف الرابط (Slug) غير صالح.'}, 400);
+        }
         if (targetTenantId === user.tenant_id && status === 'suspended') {
           return json({error: 'لا يمكنك إيقاف مؤسسة المالك الأساسية الحالية.'}, 400);
         }
-        if (slug !== existing.slug) {
+        if (caps.hasTenantSlug && slug !== existingSlug) {
           const dup = await db
             .prepare('SELECT id FROM tenants WHERE slug = ? AND id != ?')
             .bind(slug, targetTenantId)
@@ -1737,18 +2306,42 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           if (dup) return json({error: 'معرّف الرابط مستخدم لمؤسسة أخرى.'}, 409);
         }
 
+        const setClauses: string[] = ['name = ?'];
+        const setParams: unknown[] = [name];
+        if (caps.hasTenantSlug) {
+          setClauses.push('slug = ?');
+          setParams.push(slug);
+        }
+        if (caps.hasTenantPhone) {
+          setClauses.push('phone = ?');
+          setParams.push(phone);
+        }
+        if (caps.hasTenantEmail) {
+          setClauses.push('email = ?');
+          setParams.push(email);
+        }
+        if (caps.hasTenantAddress) {
+          setClauses.push('address = ?');
+          setParams.push(address);
+        }
+        if (caps.hasTenantStatus) {
+          setClauses.push('status = ?');
+          setParams.push(status);
+        }
+        if (caps.hasTenantUpdatedAt) {
+          setClauses.push(`updated_at = datetime('now')`);
+        }
+        setParams.push(targetTenantId);
+
         await db
-          .prepare(
-            `UPDATE tenants SET name = ?, slug = ?, phone = ?, email = ?, address = ?, status = ?, updated_at = datetime('now')
-             WHERE id = ?`
-          )
-          .bind(name, slug, phone, email, address, status, targetTenantId)
+          .prepare(`UPDATE tenants SET ${setClauses.join(', ')} WHERE id = ?`)
+          .bind(...setParams)
           .run();
 
         if (body.name !== undefined) {
-          await setSetting(db, 'center_name', name, targetTenantId);
+          await setSetting(db, 'center_name', name, targetTenantId, caps);
         }
-        if (body.monthly_price !== undefined && body.monthly_price !== '') {
+        if (caps.hasSubscriptionsTable && body.monthly_price !== undefined && body.monthly_price !== '') {
           const price = parsePositiveNumber(body.monthly_price, 0);
           if (price > 0) {
             await db
@@ -1762,20 +2355,21 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         }
 
         await writeAuditLog(db, {
-          tenantId: 1,
+          tenantId: caps.defaultTenantId,
           userId: user.id,
           action: 'SUPER_ADMIN_UPDATE_TENANT',
           entityType: 'tenant',
           entityId: targetTenantId,
-          details: {name, slug, status},
+          details: {name, slug: caps.hasTenantSlug ? slug : targetTenantId, status},
           ipAddress: ip,
         });
 
         return json({success: true, message: 'تم تحديث بيانات المؤسسة بنجاح.'});
       }
 
-      if ((m = path.match(/^\/super-admin\/tenants\/(\d+)\/admins$/)) && method === 'POST') {
-        const targetTenantId = Number(m[1]);
+      if ((m = path.match(/^\/super-admin\/tenants\/([^/]+)\/admins$/)) && method === 'POST') {
+        const targetTenantId = decodeURIComponent(m[1]).trim();
+        if (!caps.hasTenantsTable) return json({error: 'المؤسسة غير موجودة.'}, 404);
         const tenantRow = await db.prepare('SELECT id FROM tenants WHERE id = ?').bind(targetTenantId).first();
         if (!tenantRow) return json({error: 'المؤسسة غير موجودة.'}, 404);
 
@@ -1813,8 +2407,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         return json({id: ins.meta.last_row_id, message: 'تم إنشاء حساب مدير المؤسسة بنجاح.'}, 201);
       }
 
-      if ((m = path.match(/^\/super-admin\/tenants\/(\d+)\/users\/(\d+)\/reset-password$/)) && method === 'POST') {
-        const targetTenantId = Number(m[1]);
+      if ((m = path.match(/^\/super-admin\/tenants\/([^/]+)\/users\/(\d+)\/reset-password$/)) && method === 'POST') {
+        const targetTenantId = decodeURIComponent(m[1]).trim();
         const targetUserId = Number(m[2]);
         const body = await readJsonBody(request);
         const newPassword = typeof body.new_password === 'string' ? body.new_password.trim() : '';
@@ -1843,8 +2437,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         return json({success: true, message: `تم إعادة تعيين كلمة مرور ${targetUser.full_name} وإنهاء جلساته.`});
       }
 
-      if ((m = path.match(/^\/super-admin\/tenants\/(\d+)\/users\/(\d+)\/status$/)) && method === 'PUT') {
-        const targetTenantId = Number(m[1]);
+      if ((m = path.match(/^\/super-admin\/tenants\/([^/]+)\/users\/(\d+)\/status$/)) && method === 'PUT') {
+        const targetTenantId = decodeURIComponent(m[1]).trim();
         const targetUserId = Number(m[2]);
         if (targetUserId === user.id) return json({error: 'لا يمكنك تعطيل حسابك الحالي.'}, 400);
         const body = await readJsonBody(request);
@@ -1874,9 +2468,12 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         return json({success: true, message: status === 'active' ? 'تم تفعيل الحساب.' : 'تم تعطيل الحساب وإنهاء جلساته.'});
       }
 
-      if ((m = path.match(/^\/super-admin\/tenants\/(\d+)\/subscription\/extend$/)) && method === 'POST') {
-        const targetTenantId = Number(m[1]);
-        const tenantRow = await db.prepare('SELECT id, name FROM tenants WHERE id = ?').bind(targetTenantId).first<{id: number; name: string}>();
+      if ((m = path.match(/^\/super-admin\/tenants\/([^/]+)\/subscription\/extend$/)) && method === 'POST') {
+        if (!caps.hasSubscriptionsTable) {
+          return json({error: 'جدول الاشتراكات غير متوفر في قاعدة البيانات الحالية.'}, 503);
+        }
+        const targetTenantId = decodeURIComponent(m[1]).trim();
+        const tenantRow = await db.prepare('SELECT id, name FROM tenants WHERE id = ?').bind(targetTenantId).first<{id: string | number; name: string}>();
         if (!tenantRow) return json({error: 'المؤسسة غير موجودة.'}, 404);
 
         const body = await readJsonBody(request);
@@ -1891,8 +2488,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
             current_period_end: string;
           }>();
 
-        const defaultPrice = parsePositiveNumber(await getPlatformSetting(db, 'default_monthly_price', '300'), 300);
-        const currency = (await getPlatformSetting(db, 'currency', 'EGP')) || 'EGP';
+        const defaultPrice = parsePositiveNumber(await getPlatformSetting(db, 'default_monthly_price', '300', caps), 300);
+        const currency = (await getPlatformSetting(db, 'currency', 'EGP', caps)) || 'EGP';
         const monthlyPrice =
           body.monthly_price !== undefined && body.monthly_price !== ''
             ? parsePositiveNumber(body.monthly_price, currentSub?.monthly_price ?? defaultPrice)
@@ -1943,8 +2540,15 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           subId = Number(sIns.meta.last_row_id);
         }
 
-        if (explicitStatus === 'active' || explicitStatus === 'trial') {
-          await db.prepare(`UPDATE tenants SET status = 'active', updated_at = datetime('now') WHERE id = ?`).bind(targetTenantId).run();
+        if ((explicitStatus === 'active' || explicitStatus === 'trial') && caps.hasTenantsTable && caps.hasTenantStatus) {
+          await db
+            .prepare(
+              caps.hasTenantUpdatedAt
+                ? `UPDATE tenants SET status = 'active', updated_at = datetime('now') WHERE id = ?`
+                : `UPDATE tenants SET status = 'active' WHERE id = ?`
+            )
+            .bind(targetTenantId)
+            .run();
         }
 
         await writeAuditLog(db, {
@@ -1957,45 +2561,57 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           ipAddress: ip,
         });
 
-        const updatedSub = await evaluateTenantSubscription(db, targetTenantId);
+        const updatedSub = await evaluateTenantSubscription(db, targetTenantId, caps);
         return json({success: true, subscription: updatedSub, message: 'تم تحديث وتمديد اشتراك المؤسسة بنجاح.'});
       }
 
       if (path === '/super-admin/subscriptions' && method === 'GET') {
+        const tenantFields = buildTenantSelectSql(caps, '');
+        const paySlugExpr = caps.hasTenantSlug ? 't.slug' : 't.id';
         const [tenantsRes, paymentsRes] = await Promise.all([
-          db.prepare('SELECT id, name, slug, phone, status FROM tenants ORDER BY id DESC').all<{
-            id: number;
-            name: string;
-            slug: string;
-            phone: string;
-            status: 'active' | 'suspended';
-          }>(),
-          db
-            .prepare(
-              `SELECT sp.*, t.name as tenant_name, t.slug as tenant_slug,
-                      u1.full_name as submitted_by_name, u2.full_name as reviewed_by_name
-               FROM subscription_payments sp
-               JOIN tenants t ON t.id = sp.tenant_id
-               LEFT JOIN users u1 ON u1.id = sp.submitted_by
-               LEFT JOIN users u2 ON u2.id = sp.reviewed_by
-               ORDER BY CASE WHEN sp.status = 'pending_review' THEN 0 ELSE 1 END, sp.created_at DESC
-               LIMIT 150`
-            )
-            .all(),
+          caps.hasTenantsTable
+            ? db.prepare(`SELECT ${tenantFields} FROM tenants ORDER BY rowid DESC`).all<{
+                id: string | number;
+                name: string;
+                slug: string | number;
+                phone: string;
+                status: 'active' | 'suspended';
+              }>()
+            : Promise.resolve({results: []}),
+          caps.hasSubscriptionPaymentsTable
+            ? db
+                .prepare(
+                  `SELECT sp.*, t.name as tenant_name, ${paySlugExpr} as tenant_slug,
+                          u1.full_name as submitted_by_name, u2.full_name as reviewed_by_name
+                   FROM subscription_payments sp
+                   JOIN tenants t ON t.id = sp.tenant_id
+                   LEFT JOIN users u1 ON u1.id = sp.submitted_by
+                   LEFT JOIN users u2 ON u2.id = sp.reviewed_by
+                   ORDER BY CASE WHEN sp.status = 'pending_review' THEN 0 ELSE 1 END, sp.created_at DESC
+                   LIMIT 150`
+                )
+                .all()
+            : Promise.resolve({results: []}),
         ]);
 
         const subscriptions = await Promise.all(
-          tenantsRes.results.map(async (t) => ({
-            tenant: t,
-            subscription: await evaluateTenantSubscription(db, t.id),
-          }))
+          tenantsRes.results.map(async (t) => {
+            const tid = normalizeTenantId(t.id, caps.defaultTenantId);
+            return {
+              tenant: {...t, id: tid, slug: normalizeTenantId(t.slug, tid)},
+              subscription: await evaluateTenantSubscription(db, tid, caps),
+            };
+          })
         );
         return json({subscriptions, payments: paymentsRes.results});
       }
 
       if (path === '/super-admin/payments' && method === 'POST') {
+        if (!caps.hasSubscriptionsTable || !caps.hasSubscriptionPaymentsTable) {
+          return json({error: 'جداول اشتراكات ومدفوعات المنصة غير متوفرة في قاعدة البيانات الحالية.'}, 503);
+        }
         const body = await readJsonBody(request);
-        const targetTenantId = Number(body.tenant_id);
+        const targetTenantId = cleanText(String(body.tenant_id ?? ''), 120);
         const periodMonths = Math.max(1, Math.min(36, Math.floor(Number(body.period_months) || 1)));
         const amount = parsePositiveNumber(body.amount, 0);
         const paymentMethod = cleanText(body.payment_method || 'cash', 60) || 'cash';
@@ -2005,7 +2621,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         if (!targetTenantId || amount <= 0) {
           return json({error: 'يرجى تحديد المؤسسة وإدخال مبلغ دفع صحيح.'}, 400);
         }
-        const tenantRow = await db.prepare('SELECT id, name FROM tenants WHERE id = ?').bind(targetTenantId).first<{id: number; name: string}>();
+        const tenantRow = await db.prepare('SELECT id, name FROM tenants WHERE id = ?').bind(targetTenantId).first<{id: string | number; name: string}>();
         if (!tenantRow) return json({error: 'المؤسسة غير موجودة.'}, 404);
 
         const currentSub = await db
@@ -2013,7 +2629,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           .bind(targetTenantId)
           .first<{id: number; monthly_price: number; currency: string; current_period_end: string}>();
 
-        const currency = currentSub?.currency || (await getPlatformSetting(db, 'currency', 'EGP')) || 'EGP';
+        const currency = currentSub?.currency || (await getPlatformSetting(db, 'currency', 'EGP', caps)) || 'EGP';
         const now = new Date();
         const existingEndMs = parseSqliteDateMs(currentSub?.current_period_end);
         const anchor = existingEndMs > now.getTime() ? new Date(existingEndMs) : now;
@@ -2048,7 +2664,16 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           .bind(targetTenantId, subId, amount, currency, paymentMethod, paymentDate, periodMonths, referenceNote, user.id, user.id)
           .run();
 
-        await db.prepare(`UPDATE tenants SET status = 'active', updated_at = datetime('now') WHERE id = ?`).bind(targetTenantId).run();
+        if (caps.hasTenantsTable && caps.hasTenantStatus) {
+          await db
+            .prepare(
+              caps.hasTenantUpdatedAt
+                ? `UPDATE tenants SET status = 'active', updated_at = datetime('now') WHERE id = ?`
+                : `UPDATE tenants SET status = 'active' WHERE id = ?`
+            )
+            .bind(targetTenantId)
+            .run();
+        }
         await db
           .prepare(
             `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
@@ -2070,7 +2695,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         return json(
           {
             id: pIns.meta.last_row_id,
-            subscription: await evaluateTenantSubscription(db, targetTenantId),
+            subscription: await evaluateTenantSubscription(db, targetTenantId, caps),
             message: `تم تسجيل الدفعة وتفعيل اشتراك "${tenantRow.name}" لمدة ${periodMonths} شهر بنجاح.`,
           },
           201
@@ -2078,6 +2703,9 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
 
       if ((m = path.match(/^\/super-admin\/payments\/(\d+)\/review$/)) && method === 'POST') {
+        if (!caps.hasSubscriptionsTable || !caps.hasSubscriptionPaymentsTable) {
+          return json({error: 'جداول اشتراكات ومدفوعات المنصة غير متوفرة في قاعدة البيانات الحالية.'}, 503);
+        }
         const payId = Number(m[1]);
         const body = await readJsonBody(request);
         const action = body.action === 'reject' ? 'reject' : 'approve';
@@ -2088,7 +2716,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           .bind(payId)
           .first<{
             id: number;
-            tenant_id: number;
+            tenant_id: string | number;
             subscription_id: number | null;
             amount: number;
             currency: string;
@@ -2099,6 +2727,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         if (payRow.status !== 'pending_review') {
           return json({error: 'تمت مراجعة هذا الطلب مسبقاً.'}, 400);
         }
+        const payTenantId = normalizeTenantId(payRow.tenant_id, caps.defaultTenantId);
 
         if (action === 'reject') {
           await db
@@ -2115,13 +2744,13 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
                VALUES (?, 'admin', 'تم رفض طلب تجديد الاشتراك', ?, 'subscription_renewal', 'subscription_payment', ?)`
             )
             .bind(
-              payRow.tenant_id,
+              payTenantId,
               rejectionReason ? `تم رفض طلب التجديد. السبب: ${rejectionReason}` : 'تم رفض طلب تجديد الاشتراك. يرجى مراجعة إدارة المنصة.',
               payId
             )
             .run();
           await writeAuditLog(db, {
-            tenantId: payRow.tenant_id,
+            tenantId: payTenantId,
             userId: user.id,
             action: 'SUPER_ADMIN_REJECT_PAYMENT',
             entityType: 'subscription_payment',
@@ -2135,7 +2764,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         // Approve and extend subscription without losing any tenant data
         const currentSub = await db
           .prepare('SELECT * FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1')
-          .bind(payRow.tenant_id)
+          .bind(payTenantId)
           .first<{id: number; current_period_end: string; monthly_price: number; currency: string}>();
 
         const now = new Date();
@@ -2151,8 +2780,19 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
                WHERE id = ?`
             )
             .bind(user.id, payId),
-          db.prepare(`UPDATE tenants SET status = 'active', updated_at = datetime('now') WHERE id = ?`).bind(payRow.tenant_id),
         ];
+
+        if (caps.hasTenantsTable && caps.hasTenantStatus) {
+          stmts.push(
+            db
+              .prepare(
+                caps.hasTenantUpdatedAt
+                  ? `UPDATE tenants SET status = 'active', updated_at = datetime('now') WHERE id = ?`
+                  : `UPDATE tenants SET status = 'active' WHERE id = ?`
+              )
+              .bind(payTenantId)
+          );
+        }
 
         if (currentSub) {
           stmts.push(
@@ -2169,7 +2809,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
                 `INSERT INTO subscriptions (tenant_id, plan_name, status, monthly_price, currency, current_period_start, current_period_end)
                  VALUES (?, 'monthly', 'active', ?, ?, datetime('now'), ?)`
               )
-              .bind(payRow.tenant_id, payRow.amount / payRow.period_months, payRow.currency, newEndSql)
+              .bind(payTenantId, payRow.amount / payRow.period_months, payRow.currency, newEndSql)
           );
         }
         await db.batch(stmts);
@@ -2180,14 +2820,14 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
              VALUES (?, 'admin', 'تم تفعيل تجديد الاشتراك بنجاح', ?, 'subscription_renewal', 'subscription_payment', ?)`
           )
           .bind(
-            payRow.tenant_id,
+            payTenantId,
             `تم اعتماد دفعة الاشتراك بمبلغ ${payRow.amount} ${payRow.currency} وتمديد الاشتراك لمدة ${payRow.period_months} شهر.`,
             payId
           )
           .run();
 
         await writeAuditLog(db, {
-          tenantId: payRow.tenant_id,
+          tenantId: payTenantId,
           userId: user.id,
           action: 'SUPER_ADMIN_APPROVE_PAYMENT',
           entityType: 'subscription_payment',
@@ -2198,7 +2838,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
         return json({
           success: true,
-          subscription: await evaluateTenantSubscription(db, payRow.tenant_id),
+          subscription: await evaluateTenantSubscription(db, payTenantId, caps),
           message: 'تم اعتماد الدفع وتفعيل اشتراك المؤسسة بنجاح.',
         });
       }
@@ -2635,12 +3275,12 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const dup = await db
         .prepare('SELECT student_code, tenant_id FROM students WHERE phone = ?')
         .bind(phone)
-        .first<{student_code: string; tenant_id: number}>();
+        .first<{student_code: string; tenant_id: string | number}>();
       if (dup) {
         return json(
           {
             error:
-              dup.tenant_id === tenantId
+              normalizeTenantId(dup.tenant_id, caps.defaultTenantId) === tenantId
                 ? `رقم الهاتف مسجل بالفعل للطالب ${dup.student_code}.`
                 : 'رقم الهاتف مسجل مسبقاً في المنصة. يرجى استخدام رقم مختلف.',
           },
@@ -2850,12 +3490,12 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const dup = await db
         .prepare('SELECT student_code, tenant_id FROM students WHERE phone = ? AND id != ?')
         .bind(phone, studentId)
-        .first<{student_code: string; tenant_id: number}>();
+        .first<{student_code: string; tenant_id: string | number}>();
       if (dup) {
         return json(
           {
             error:
-              dup.tenant_id === tenantId
+              normalizeTenantId(dup.tenant_id, caps.defaultTenantId) === tenantId
                 ? `رقم الهاتف مستخدم بالفعل للطالب ${dup.student_code}.`
                 : 'رقم الهاتف مستخدم مسبقاً في المنصة.',
           },
@@ -4337,10 +4977,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (!targetUser) return json({error: 'المستخدم غير موجود.'}, 404);
 
       if (!user.is_super_admin) {
-        const isTargetSuper = await db
-          .prepare('SELECT 1 FROM platform_admins WHERE user_id = ? AND is_active = 1')
-          .bind(userId)
-          .first();
+        const isTargetSuper = await checkIsSuperAdmin(db, userId, targetUser.role, tenantId, caps);
         if (isTargetSuper) return json({error: 'لا يمكنك تعديل حساب صاحب المنصة.'}, 403);
       }
 
@@ -4415,10 +5052,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (!targetUser) return json({error: 'المستخدم غير موجود.'}, 404);
 
       if (!user.is_super_admin) {
-        const isTargetSuper = await db
-          .prepare('SELECT 1 FROM platform_admins WHERE user_id = ? AND is_active = 1')
-          .bind(userId)
-          .first();
+        const isTargetSuper = await checkIsSuperAdmin(db, userId, targetUser.role, tenantId, caps);
         if (isTargetSuper) return json({error: 'لا يمكنك إعادة تعيين كلمة مرور صاحب المنصة.'}, 403);
       }
 
@@ -4465,12 +5099,33 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
     if (path === '/settings' && method === 'GET') {
       if (!hasRole(user, ['admin', 'accountant'])) return json({error: 'غير مصرح.'}, 403);
-      const rows = await db
-        .prepare('SELECT key, value FROM tenant_settings WHERE tenant_id = ?')
-        .bind(tenantId)
-        .all<{key: string; value: string}>();
       const settings: Record<string, string> = {};
-      for (const r of rows.results) settings[r.key] = r.value;
+      if (caps.hasTenantSettingsTable) {
+        const rows = await db
+          .prepare('SELECT key, value FROM tenant_settings WHERE tenant_id = ?')
+          .bind(tenantId)
+          .all<{key: string; value: string}>();
+        for (const r of rows.results) settings[r.key] = r.value;
+      }
+      if (Object.keys(settings).length === 0 && caps.hasSettingsTable) {
+        if (caps.settingsHasTenantId) {
+          const scopedRows = await db
+            .prepare('SELECT key, value FROM settings WHERE tenant_id = ?')
+            .bind(tenantId)
+            .all<{key: string; value: string}>();
+          for (const r of scopedRows.results) settings[r.key] = r.value;
+        }
+        if (Object.keys(settings).length === 0 && (tenantId === caps.defaultTenantId || !caps.settingsHasTenantId)) {
+          const allRows = await db
+            .prepare('SELECT key, value FROM settings')
+            .all<{key: string; value: string}>();
+          for (const r of allRows.results) settings[r.key] = r.value;
+        }
+      }
+      if (!settings.center_name) settings.center_name = user.tenant_name || 'Scan & Pay';
+      if (!settings.currency_label) settings.currency_label = 'ج.م';
+      if (!settings.default_monthly_fee) settings.default_monthly_fee = '300';
+      if (!settings.registration_open) settings.registration_open = '1';
       return json({settings, tenantSlug: user.tenant_slug});
     }
 
@@ -4493,12 +5148,16 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           : rawBody;
       for (const k of allowedKeys) {
         if (body[k] !== undefined) {
-          await setSetting(db, k, cleanText(String(body[k]), 300), tenantId);
+          await setSetting(db, k, cleanText(String(body[k]), 300), tenantId, caps);
         }
       }
-      if (body.center_name !== undefined && cleanText(String(body.center_name), 140).length >= 2) {
+      if (caps.hasTenantsTable && body.center_name !== undefined && cleanText(String(body.center_name), 140).length >= 2) {
         await db
-          .prepare(`UPDATE tenants SET name = ?, updated_at = datetime('now') WHERE id = ?`)
+          .prepare(
+            caps.hasTenantUpdatedAt
+              ? `UPDATE tenants SET name = ?, updated_at = datetime('now') WHERE id = ?`
+              : `UPDATE tenants SET name = ? WHERE id = ?`
+          )
           .bind(cleanText(String(body.center_name), 140), tenantId)
           .run();
       }
@@ -4515,9 +5174,16 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
     if (path === '/settings/backup' && method === 'GET') {
       if (!hasRole(user, ['admin'])) return json({error: 'غير مصرح.'}, 403);
+      const settingsPromise = caps.hasTenantSettingsTable
+        ? db.prepare('SELECT * FROM tenant_settings WHERE tenant_id = ?').bind(tenantId).all()
+        : caps.hasSettingsTable
+          ? caps.settingsHasTenantId
+            ? db.prepare('SELECT * FROM settings WHERE tenant_id = ?').bind(tenantId).all()
+            : db.prepare('SELECT * FROM settings').all()
+          : Promise.resolve({results: []});
       const [settings, teachers, groups, students, student_groups, student_registration_requests, attendance, monthly_fees, payments, payment_reversals] =
         await Promise.all([
-          db.prepare('SELECT * FROM tenant_settings WHERE tenant_id = ?').bind(tenantId).all(),
+          settingsPromise,
           db.prepare('SELECT * FROM teachers WHERE tenant_id = ?').bind(tenantId).all(),
           db.prepare('SELECT * FROM groups WHERE tenant_id = ?').bind(tenantId).all(),
           db.prepare('SELECT * FROM students WHERE tenant_id = ?').bind(tenantId).all(),

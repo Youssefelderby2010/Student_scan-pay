@@ -2,7 +2,7 @@ export type UserRole = 'admin' | 'teacher' | 'accountant' | 'attendance_operator
 
 export interface TenantSubscriptionSummary {
   id: number | null;
-  tenant_id: number;
+  tenant_id: string;
   plan_name: string;
   status: 'trial' | 'active' | 'expired' | 'suspended';
   effective_status: 'trial' | 'active' | 'expired' | 'suspended';
@@ -27,7 +27,7 @@ export interface AuthUser {
   teacher_id: number | null;
   student_id: number | null;
   status: string;
-  tenant_id: number;
+  tenant_id: string;
   tenant_name: string;
   tenant_slug: string;
   tenant_status: 'active' | 'suspended';
@@ -36,7 +36,7 @@ export interface AuthUser {
 }
 
 export interface TenantInfo {
-  id: number;
+  id: string;
   name: string;
   slug: string;
   phone: string;
@@ -59,7 +59,7 @@ export interface TenantListItem extends TenantInfo {
 
 export interface SubscriptionPaymentRecord {
   id: number;
-  tenant_id: number;
+  tenant_id: string;
   tenant_name?: string;
   tenant_slug?: string;
   subscription_id: number | null;
@@ -97,7 +97,7 @@ export interface PlatformOverviewResponse {
     renewal_instructions: string;
   };
   expiringSoonTenants: Array<{
-    id: number;
+    id: string;
     name: string;
     slug: string;
     phone: string;

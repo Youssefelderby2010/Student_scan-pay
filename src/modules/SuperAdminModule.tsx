@@ -106,7 +106,7 @@ export const SuperAdminModule: React.FC = () => {
   const [recordingPay, setRecordingPay] = useState(false);
 
   // Selected Tenant Detail Drawer/Modal
-  const [selectedTenantId, setSelectedTenantId] = useState<number | null>(null);
+  const [selectedTenantId, setSelectedTenantId] = useState<string | null>(null);
   const [tenantDetail, setTenantDetail] = useState<TenantDetailResponse | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [copiedSlug, setCopiedSlug] = useState(false);
@@ -166,13 +166,13 @@ export const SuperAdminModule: React.FC = () => {
     loadAll();
   }, []);
 
-  const loadTenantDetail = async (id: number) => {
+  const loadTenantDetail = async (id: string) => {
     setSelectedTenantId(id);
     setLoadingDetail(true);
     setResetTarget(null);
     setResetPassVal('');
     try {
-      const res = await apiRequest<TenantDetailResponse>(`/api/super-admin/tenants/${id}`);
+      const res = await apiRequest<TenantDetailResponse>(`/api/super-admin/tenants/${encodeURIComponent(id)}`);
       setTenantDetail(res);
       setEditName(res.tenant.name);
       setEditPhone(res.tenant.phone || '');
@@ -233,7 +233,7 @@ export const SuperAdminModule: React.FC = () => {
     setBanner(null);
     setCreatingTenant(true);
     try {
-      const res = await apiRequest<{message: string; tenant: {id: number}}>('/api/super-admin/tenants', {
+      const res = await apiRequest<{message: string; tenant: {id: string}}>('/api/super-admin/tenants', {
         method: 'POST',
         body: {
           name: newName,
@@ -277,7 +277,7 @@ export const SuperAdminModule: React.FC = () => {
     setBanner(null);
     const nextStatus = t.status === 'active' ? 'suspended' : 'active';
     try {
-      const res = await apiRequest<{message: string}>(`/api/super-admin/tenants/${t.id}`, {
+      const res = await apiRequest<{message: string}>(`/api/super-admin/tenants/${encodeURIComponent(t.id)}`, {
         method: 'PUT',
         body: {status: nextStatus},
       });
@@ -295,7 +295,7 @@ export const SuperAdminModule: React.FC = () => {
     setSavingTenant(true);
     setBanner(null);
     try {
-      const res = await apiRequest<{message: string}>(`/api/super-admin/tenants/${tenantDetail.tenant.id}`, {
+      const res = await apiRequest<{message: string}>(`/api/super-admin/tenants/${encodeURIComponent(tenantDetail.tenant.id)}`, {
         method: 'PUT',
         body: {
           name: editName,
@@ -322,7 +322,7 @@ export const SuperAdminModule: React.FC = () => {
     setBanner(null);
     try {
       const res = await apiRequest<{message: string}>(
-        `/api/super-admin/tenants/${tenantDetail.tenant.id}/subscription/extend`,
+        `/api/super-admin/tenants/${encodeURIComponent(tenantDetail.tenant.id)}/subscription/extend`,
         {
           method: 'POST',
           body: {
@@ -351,7 +351,7 @@ export const SuperAdminModule: React.FC = () => {
     setBanner(null);
     try {
       const res = await apiRequest<{message: string}>(
-        `/api/super-admin/tenants/${tenantDetail.tenant.id}/admins`,
+        `/api/super-admin/tenants/${encodeURIComponent(tenantDetail.tenant.id)}/admins`,
         {
           method: 'POST',
           body: {
@@ -382,7 +382,7 @@ export const SuperAdminModule: React.FC = () => {
     setBanner(null);
     try {
       const res = await apiRequest<{message: string}>(
-        `/api/super-admin/tenants/${tenantDetail.tenant.id}/users/${resetTarget.id}/reset-password`,
+        `/api/super-admin/tenants/${encodeURIComponent(tenantDetail.tenant.id)}/users/${resetTarget.id}/reset-password`,
         {
           method: 'POST',
           body: {new_password: resetPassVal},
@@ -404,7 +404,7 @@ export const SuperAdminModule: React.FC = () => {
     try {
       const nextStatus = u.status === 'active' ? 'inactive' : 'active';
       const res = await apiRequest<{message: string}>(
-        `/api/super-admin/tenants/${tenantDetail.tenant.id}/users/${u.id}/status`,
+        `/api/super-admin/tenants/${encodeURIComponent(tenantDetail.tenant.id)}/users/${u.id}/status`,
         {
           method: 'PUT',
           body: {status: nextStatus},
@@ -443,7 +443,7 @@ export const SuperAdminModule: React.FC = () => {
       const res = await apiRequest<{message: string}>('/api/super-admin/payments', {
         method: 'POST',
         body: {
-          tenant_id: Number(payTenantId),
+          tenant_id: payTenantId,
           period_months: Number(payMonths) || 1,
           amount: Number(payAmount),
           payment_method: payMethod,
@@ -454,7 +454,7 @@ export const SuperAdminModule: React.FC = () => {
       setBanner({type: 'success', text: res.message});
       setPayNote('');
       await loadAll();
-      if (selectedTenantId && Number(payTenantId) === selectedTenantId) {
+      if (selectedTenantId && payTenantId === selectedTenantId) {
         loadTenantDetail(selectedTenantId);
       }
     } catch (err) {
@@ -885,7 +885,7 @@ export const SuperAdminModule: React.FC = () => {
                             <Eye className="w-3.5 h-3.5" />
                             <span>إدارة</span>
                           </button>
-                          {t.id !== 1 && (
+                          {t.id !== '1' && t.id !== 'main_tenant' && (
                             <button
                               type="button"
                               onClick={() => handleToggleTenantStatus(t)}

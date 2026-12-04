@@ -81,13 +81,30 @@ export function generateNextCode(entity: SequenceEntity): string {
   }
 }
 
-export function getSetting(key: string, defaultValue = '', tenantId = 1): string {
+function tableExists(name: string): boolean {
   const row = db
-    .prepare('SELECT value FROM tenant_settings WHERE tenant_id = ? AND key = ?')
-    .get(tenantId, key) as {value: string} | undefined;
-  if (row) return row.value;
-  if (tenantId === 1) {
-    const fallback = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as
+    .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?")
+    .get(name);
+  return Boolean(row);
+}
+
+export function getSetting(key: string, defaultValue = '', tenantId = 'main_tenant'): string {
+  const tid = String(tenantId || 'main_tenant');
+  if (tableExists('tenant_settings')) {
+    const row = db
+      .prepare('SELECT value FROM tenant_settings WHERE tenant_id = ? AND key = ?')
+      .get(tid, key) as {value: string} | undefined;
+    if (row) return row.value;
+  }
+  if (tableExists('settings')) {
+    const cols = db.prepare('PRAGMA table_info(settings)').all() as Array<{name: string}>;
+    if (cols.some((c) => c.name === 'tenant_id')) {
+      const scoped = db
+        .prepare('SELECT value FROM settings WHERE key = ? AND tenant_id = ? LIMIT 1')
+        .get(key, tid) as {value: string} | undefined;
+      if (scoped) return scoped.value;
+    }
+    const fallback = db.prepare('SELECT value FROM settings WHERE key = ? LIMIT 1').get(key) as
       | {value: string}
       | undefined;
     if (fallback) return fallback.value;
@@ -95,22 +112,53 @@ export function getSetting(key: string, defaultValue = '', tenantId = 1): string
   return defaultValue;
 }
 
-export function setSetting(key: string, value: string, tenantId = 1): void {
-  db.prepare(
-    `INSERT INTO tenant_settings (tenant_id, key, value, updated_at)
-     VALUES (?, ?, ?, datetime('now'))
-     ON CONFLICT(tenant_id, key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-  ).run(tenantId, key, value);
-  if (tenantId === 1) {
+export function setSetting(key: string, value: string, tenantId = 'main_tenant'): void {
+  const tid = String(tenantId || 'main_tenant');
+  const hasTenantSettings = tableExists('tenant_settings');
+  if (hasTenantSettings) {
     db.prepare(
-      `INSERT INTO settings (key, value, updated_at, tenant_id)
-       VALUES (?, ?, datetime('now'), 1)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-    ).run(key, value);
+      `INSERT INTO tenant_settings (tenant_id, key, value, updated_at)
+       VALUES (?, ?, ?, datetime('now'))
+       ON CONFLICT(tenant_id, key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+    ).run(tid, key, value);
+  }
+  if (tableExists('settings') && (!hasTenantSettings || tid === 'main_tenant' || tid === '1')) {
+    const cols = db.prepare('PRAGMA table_info(settings)').all() as Array<{name: string}>;
+    const hasTid = cols.some((c) => c.name === 'tenant_id');
+    const hasUpdated = cols.some((c) => c.name === 'updated_at');
+    if (hasTid) {
+      const upd = db
+        .prepare(
+          hasUpdated
+            ? `UPDATE settings SET value = ?, updated_at = datetime('now') WHERE key = ? AND tenant_id = ?`
+            : `UPDATE settings SET value = ? WHERE key = ? AND tenant_id = ?`
+        )
+        .run(value, key, tid);
+      if (upd.changes === 0) {
+        db.prepare(
+          hasUpdated
+            ? `INSERT OR REPLACE INTO settings (key, value, updated_at, tenant_id) VALUES (?, ?, datetime('now'), ?)`
+            : `INSERT OR REPLACE INTO settings (key, value, tenant_id) VALUES (?, ?, ?)`
+        ).run(key, value, tid);
+      }
+    } else if (hasUpdated) {
+      db.prepare(
+        `INSERT INTO settings (key, value, updated_at)
+         VALUES (?, ?, datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+      ).run(key, value);
+    } else {
+      db.prepare(
+        `INSERT INTO settings (key, value)
+         VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+      ).run(key, value);
+    }
   }
 }
 
 export function getPlatformSetting(key: string, defaultValue = ''): string {
+  if (!tableExists('platform_settings')) return defaultValue;
   const row = db.prepare('SELECT value FROM platform_settings WHERE key = ?').get(key) as
     | {value: string}
     | undefined;
@@ -118,6 +166,7 @@ export function getPlatformSetting(key: string, defaultValue = ''): string {
 }
 
 export function setPlatformSetting(key: string, value: string): void {
+  if (!tableExists('platform_settings')) return;
   db.prepare(
     `INSERT INTO platform_settings (key, value, updated_at)
      VALUES (?, ?, datetime('now'))
@@ -126,11 +175,12 @@ export function setPlatformSetting(key: string, value: string): void {
 }
 
 export function seedDefaultTenantSettings(
-  tenantId: number,
+  tenantId: string,
   tenantName: string,
   phone = '',
   address = ''
 ): void {
+  if (!tableExists('tenant_settings')) return;
   const defaults: Array<[string, string]> = [
     ['center_name', tenantName],
     ['center_phone', phone],
@@ -145,12 +195,12 @@ export function seedDefaultTenantSettings(
      VALUES (?, ?, ?, datetime('now'))`
   );
   for (const [k, v] of defaults) {
-    stmt.run(tenantId, k, v);
+    stmt.run(String(tenantId), k, v);
   }
 }
 
 export function writeAuditLog(params: {
-  tenantId?: number;
+  tenantId?: string;
   userId?: number | null;
   action: string;
   entityType: string;
@@ -162,7 +212,7 @@ export function writeAuditLog(params: {
     `INSERT INTO audit_logs (tenant_id, user_id, action, entity_type, entity_id, details_json, ip_address)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
   ).run(
-    params.tenantId ?? 1,
+    String(params.tenantId ?? 'main_tenant'),
     params.userId ?? null,
     params.action,
     params.entityType,
@@ -173,7 +223,7 @@ export function writeAuditLog(params: {
 }
 
 export function createNotification(params: {
-  tenantId?: number;
+  tenantId?: string;
   recipientRole: string;
   recipientUserId?: number | null;
   title: string;
@@ -186,7 +236,7 @@ export function createNotification(params: {
     `INSERT INTO notifications (tenant_id, recipient_role, recipient_user_id, title, message, type, related_entity, related_id)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
-    params.tenantId ?? 1,
+    String(params.tenantId ?? 'main_tenant'),
     params.recipientRole,
     params.recipientUserId ?? null,
     params.title,

@@ -187,7 +187,7 @@ export default function App() {
 
   const navigateRoute = (mode: 'app' | 'register', tenantSlug?: string) => {
     const slugQuery =
-      mode === 'register' && tenantSlug && tenantSlug !== 'default'
+      mode === 'register' && tenantSlug && tenantSlug !== 'default' && tenantSlug !== 'main_tenant'
         ? `?tenant=${encodeURIComponent(tenantSlug)}`
         : '';
     const targetPath = mode === 'register' ? `/register${slugQuery}` : '/';

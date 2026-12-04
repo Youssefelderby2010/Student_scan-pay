@@ -150,7 +150,7 @@ export const DashboardModule: React.FC<Props> = ({
   const [activeTrendIdx, setActiveTrendIdx] = useState<number | null>(null);
 
   const registrationUrl =
-    user.tenant_slug && user.tenant_slug !== 'default'
+    user.tenant_slug && user.tenant_slug !== 'default' && user.tenant_slug !== 'main_tenant'
       ? `${window.location.origin}/register?tenant=${encodeURIComponent(user.tenant_slug)}`
       : `${window.location.origin}/register`;
 
