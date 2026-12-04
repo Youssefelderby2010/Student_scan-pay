@@ -932,6 +932,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
 
       const normalized = convertArabicDigits(identifierRaw).trim();
+      const resetTenant = await resolvePublicTenant(db, cleanSlug(body.tenant_slug || 'default') || 'default');
+      if (!resetTenant) return json({error: 'المؤسسة المحددة غير موجودة.'}, 404);
       const genericResponse = {
         success: true,
         message:
@@ -946,11 +948,11 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
             `SELECT s.id as student_id, s.tenant_id, s.student_code, s.full_name, u.id as user_id
              FROM students s
              JOIN users u ON u.student_id = s.id AND u.role = 'student' AND u.tenant_id = s.tenant_id
-             WHERE s.status = 'approved' AND u.status = 'active'
+             WHERE s.tenant_id = ? AND s.status = 'approved' AND u.status = 'active'
                AND (UPPER(s.student_code) = ? OR (s.phone != '' AND s.phone = ?))
              LIMIT 1`
           )
-          .bind(upperCode, phone || '__no_phone__')
+          .bind(resetTenant.id, upperCode, phone || '__no_phone__')
           .first<{student_id: number; tenant_id: number; student_code: string; full_name: string; user_id: number}>();
 
         if (studentRow) {
@@ -975,7 +977,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           });
         } else {
           await writeAuditLog(db, {
-            tenantId: 1,
+            tenantId: resetTenant.id,
             userId: null,
             action: 'PASSWORD_RESET_REQUEST_IGNORED',
             entityType: 'auth',
@@ -998,7 +1000,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
              AND status = 'active'
            LIMIT 1`
         )
-        .bind(Number(body.tenant_id) || 1, lowerUsername)
+        .bind(resetTenant.id, lowerUsername)
         .first<{id: number; tenant_id: number; username: string; full_name: string; role: string}>();
 
       if (staffRow) {
@@ -1059,6 +1061,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
       const body = await readJsonBody(request);
       const username = cleanText(body.username, 80).toLowerCase();
+      const recoveryTenant = await resolvePublicTenant(db, cleanSlug(body.tenant_slug || 'default') || 'default');
+      if (!recoveryTenant) return json({error: 'المؤسسة المحددة غير موجودة.'}, 404);
       const recoveryKey = typeof body.recovery_key === 'string' ? body.recovery_key.trim() : '';
       const newPassword = typeof body.new_password === 'string' ? body.new_password : '';
 
@@ -1072,8 +1076,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const [keyValid, adminUser] = await Promise.all([
         verifySecretConstantTime(recoveryKey, configuredKey),
         db
-           .prepare(`SELECT id, tenant_id, username, status FROM users WHERE tenant_id = ? AND LOWER(username) = ? AND role = 'admin' LIMIT 1`)
-          .bind(Number(body.tenant_id) || 1, username)
+          .prepare(`SELECT id, tenant_id, username, status FROM users WHERE tenant_id = ? AND LOWER(username) = ? AND role = 'admin' LIMIT 1`)
+          .bind(recoveryTenant.id, username)
           .first<{id: number; tenant_id: number; username: string; status: string}>(),
       ]);
 
@@ -1590,9 +1594,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           return json({error: 'كلمة مرور مدير المؤسسة يجب أن لا تقل عن 6 أحرف.'}, 400);
         }
 
-        const [dupSlug, dupUser, defaultPriceStr, trialDaysStr, currency] = await Promise.all([
+        const [dupSlug, defaultPriceStr, trialDaysStr, currency] = await Promise.all([
           db.prepare('SELECT id FROM tenants WHERE slug = ?').bind(slug).first(),
-          db.prepare('SELECT id FROM users WHERE tenant_id = ? AND LOWER(username) = ?').bind(1, adminUsername).first(),
           getPlatformSetting(db, 'default_monthly_price', '300'),
           getPlatformSetting(db, 'trial_days', '7'),
           getPlatformSetting(db, 'currency', 'EGP'),
