@@ -79,6 +79,7 @@ interface SchemaCapabilities {
   hasTenantEmail: boolean;
   hasTenantAddress: boolean;
   hasTenantStatus: boolean;
+  hasTenantSubscriptionPlan: boolean;
   hasTenantCreatedAt: boolean;
   hasTenantUpdatedAt: boolean;
   hasTenantSettingsTable: boolean;
@@ -86,6 +87,13 @@ interface SchemaCapabilities {
   hasPlatformSettingsTable: boolean;
   hasSubscriptionsTable: boolean;
   hasSubscriptionPaymentsTable: boolean;
+  hasSubTrialEndsAt: boolean;
+  hasSubNotes: boolean;
+  hasSubUpdatedAt: boolean;
+  hasSubPaySubscriptionId: boolean;
+  hasSubPayRejectionReason: boolean;
+  hasNotificationsTable: boolean;
+  hasAuditLogsTable: boolean;
   hasSettingsTable: boolean;
   settingsHasTenantId: boolean;
   settingsHasUpdatedAt: boolean;
@@ -337,6 +345,8 @@ async function inspectSchemaCapabilities(db: D1Database): Promise<SchemaCapabili
   const hasPlatformSettingsTable = tableSet.has('platform_settings');
   const hasSubscriptionsTable = tableSet.has('subscriptions');
   const hasSubscriptionPaymentsTable = tableSet.has('subscription_payments');
+  const hasNotificationsTable = tableSet.has('notifications');
+  const hasAuditLogsTable = tableSet.has('audit_logs');
 
   let tenantsIdIsText = true;
   let hasTenantSlug = false;
@@ -344,6 +354,7 @@ async function inspectSchemaCapabilities(db: D1Database): Promise<SchemaCapabili
   let hasTenantEmail = false;
   let hasTenantAddress = false;
   let hasTenantStatus = false;
+  let hasTenantSubscriptionPlan = false;
   let hasTenantCreatedAt = false;
   let hasTenantUpdatedAt = false;
   let defaultTenantId = 'main_tenant';
@@ -358,6 +369,7 @@ async function inspectSchemaCapabilities(db: D1Database): Promise<SchemaCapabili
     hasTenantEmail = tCols.has('email');
     hasTenantAddress = tCols.has('address');
     hasTenantStatus = tCols.has('status');
+    hasTenantSubscriptionPlan = tCols.has('subscription_plan');
     hasTenantCreatedAt = tCols.has('created_at');
     hasTenantUpdatedAt = tCols.has('updated_at');
 
@@ -384,6 +396,26 @@ async function inspectSchemaCapabilities(db: D1Database): Promise<SchemaCapabili
     }
   }
 
+  let hasSubTrialEndsAt = false;
+  let hasSubNotes = false;
+  let hasSubUpdatedAt = false;
+  if (hasSubscriptionsTable) {
+    const subColsRes = await db.prepare('PRAGMA table_info(subscriptions)').all<{name: string}>();
+    const subCols = new Set(subColsRes.results.map((c) => c.name.toLowerCase()));
+    hasSubTrialEndsAt = subCols.has('trial_ends_at');
+    hasSubNotes = subCols.has('notes');
+    hasSubUpdatedAt = subCols.has('updated_at');
+  }
+
+  let hasSubPaySubscriptionId = false;
+  let hasSubPayRejectionReason = false;
+  if (hasSubscriptionPaymentsTable) {
+    const spColsRes = await db.prepare('PRAGMA table_info(subscription_payments)').all<{name: string}>();
+    const spCols = new Set(spColsRes.results.map((c) => c.name.toLowerCase()));
+    hasSubPaySubscriptionId = spCols.has('subscription_id');
+    hasSubPayRejectionReason = spCols.has('rejection_reason');
+  }
+
   let settingsHasTenantId = false;
   let settingsHasUpdatedAt = false;
   if (hasSettingsTable) {
@@ -401,6 +433,7 @@ async function inspectSchemaCapabilities(db: D1Database): Promise<SchemaCapabili
     hasTenantEmail,
     hasTenantAddress,
     hasTenantStatus,
+    hasTenantSubscriptionPlan,
     hasTenantCreatedAt,
     hasTenantUpdatedAt,
     hasTenantSettingsTable,
@@ -408,6 +441,13 @@ async function inspectSchemaCapabilities(db: D1Database): Promise<SchemaCapabili
     hasPlatformSettingsTable,
     hasSubscriptionsTable,
     hasSubscriptionPaymentsTable,
+    hasSubTrialEndsAt,
+    hasSubNotes,
+    hasSubUpdatedAt,
+    hasSubPaySubscriptionId,
+    hasSubPayRejectionReason,
+    hasNotificationsTable,
+    hasAuditLogsTable,
     hasSettingsTable,
     settingsHasTenantId,
     settingsHasUpdatedAt,
@@ -437,8 +477,19 @@ function buildTenantSelectSql(caps: SchemaCapabilities, alias = 't'): string {
     caps.hasTenantEmail ? `${a}email as email` : `'' as email`,
     caps.hasTenantAddress ? `${a}address as address` : `'' as address`,
     caps.hasTenantStatus ? `${a}status as status` : `'active' as status`,
+    caps.hasTenantSubscriptionPlan ? `${a}subscription_plan as subscription_plan` : `'standard' as subscription_plan`,
     caps.hasTenantCreatedAt ? `${a}created_at as created_at` : `'' as created_at`,
   ].join(', ');
+}
+
+function cleanPlanName(val: unknown, fallback = 'monthly'): string {
+  if (typeof val !== 'string') return fallback;
+  const cleaned = val
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 40);
+  return cleaned.length >= 2 ? cleaned : fallback;
 }
 
 async function getSetting(
@@ -633,24 +684,33 @@ async function evaluateTenantSubscription(
     'قم بتحويل قيمة الاشتراك عبر فودافون كاش أو إنستاباي ثم أرسل طلب التجديد مع رقم العملية ليتم التفعيل فوراً.';
 
   let tenantStatus: 'active' | 'suspended' = 'active';
-  if (caps.hasTenantsTable && caps.hasTenantStatus) {
-    const tRow = await db
-      .prepare('SELECT status FROM tenants WHERE id = ?')
-      .bind(tenantId)
-      .first<{status?: string}>();
-    if (tRow?.status === 'suspended') {
-      tenantStatus = 'suspended';
+  let tenantPlan = 'standard';
+  if (caps.hasTenantsTable) {
+    const selCols: string[] = [];
+    if (caps.hasTenantStatus) selCols.push('status');
+    if (caps.hasTenantSubscriptionPlan) selCols.push('subscription_plan');
+    if (selCols.length > 0) {
+      const tRow = await db
+        .prepare(`SELECT ${selCols.join(', ')} FROM tenants WHERE id = ?`)
+        .bind(tenantId)
+        .first<{status?: string; subscription_plan?: string}>();
+      if (tRow?.status === 'suspended') {
+        tenantStatus = 'suspended';
+      }
+      if (tRow?.subscription_plan && String(tRow.subscription_plan).trim()) {
+        tenantPlan = String(tRow.subscription_plan).trim();
+      }
     }
   }
 
   // If the subscriptions table does not exist on the existing D1 database,
-  // keep the tenant operational without crashing or blocking login/API access.
+  // keep active tenants operational without crashing or blocking login/API access.
   if (!caps.hasSubscriptionsTable) {
     const isBlocked = tenantStatus === 'suspended';
     return {
       id: null,
       tenant_id: tenantId,
-      plan_name: 'standard',
+      plan_name: tenantPlan,
       status: isBlocked ? 'suspended' : 'active',
       effective_status: isBlocked ? 'suspended' : 'active',
       monthly_price: 300,
@@ -658,7 +718,7 @@ async function evaluateTenantSubscription(
       trial_ends_at: null,
       current_period_start: null,
       current_period_end: null,
-      days_remaining: isBlocked ? 0 : 365,
+      days_remaining: 0,
       is_expiring_soon: false,
       is_blocked: isBlocked,
       tenant_status: tenantStatus,
@@ -666,10 +726,11 @@ async function evaluateTenantSubscription(
     };
   }
 
+  const trialEndSelect = caps.hasSubTrialEndsAt ? 'trial_ends_at' : 'NULL as trial_ends_at';
   const [subRow, warningDaysStr, defaultPriceStr, currencyStr, instructions] = await Promise.all([
     db
       .prepare(
-        `SELECT id, tenant_id, plan_name, status, monthly_price, currency, trial_ends_at,
+        `SELECT id, tenant_id, plan_name, status, monthly_price, currency, ${trialEndSelect},
                 current_period_start, current_period_end
          FROM subscriptions
          WHERE tenant_id = ?
@@ -697,13 +758,17 @@ async function evaluateTenantSubscription(
   const warningDays = Math.max(1, Math.floor(Number(warningDaysStr) || 3));
   const defaultPrice = parsePositiveNumber(defaultPriceStr, 300);
 
+  // When no row exists in `subscriptions` yet (e.g. immediately after additive migration
+  // where unconfirmed default periods are intentionally NOT fabricated), honor `tenants.status`:
+  // active tenants (such as `main_tenant`) stay active & operational; suspended tenants (`arqm`) stay blocked.
   if (!subRow) {
+    const isSuspended = tenantStatus === 'suspended';
     return {
       id: null,
       tenant_id: tenantId,
-      plan_name: 'monthly',
-      status: 'expired',
-      effective_status: tenantStatus === 'suspended' ? 'suspended' : 'expired',
+      plan_name: tenantPlan,
+      status: isSuspended ? 'suspended' : 'active',
+      effective_status: isSuspended ? 'suspended' : 'active',
       monthly_price: defaultPrice,
       currency: currencyStr || 'EGP',
       trial_ends_at: null,
@@ -711,7 +776,7 @@ async function evaluateTenantSubscription(
       current_period_end: null,
       days_remaining: 0,
       is_expiring_soon: false,
-      is_blocked: true,
+      is_blocked: isSuspended,
       tenant_status: tenantStatus,
       renewal_instructions: instructions,
     };
@@ -735,7 +800,7 @@ async function evaluateTenantSubscription(
   return {
     id: subRow.id,
     tenant_id: tenantId,
-    plan_name: subRow.plan_name,
+    plan_name: subRow.plan_name || tenantPlan,
     status: subRow.status,
     effective_status: effectiveStatus,
     monthly_price: subRow.monthly_price,
@@ -1809,65 +1874,118 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (!caps.hasSubscriptionPaymentsTable) {
         return json({error: 'جداول اشتراكات المنصة غير مفعلة بعد في قاعدة البيانات الحالية.'}, 503);
       }
+      // Always scope strictly to authenticated session tenantId (never trust body.tenant_id)
+      const existingPending = await db
+        .prepare(
+          `SELECT id, amount, period_months, payment_date, created_at
+           FROM subscription_payments
+           WHERE tenant_id = ? AND status = 'pending_review'
+           ORDER BY id DESC
+           LIMIT 1`
+        )
+        .bind(tenantId)
+        .first<{id: number; amount: number; period_months: number; payment_date: string; created_at: string}>();
+      if (existingPending) {
+        return json(
+          {
+            error:
+              'لديك طلب تجديد اشتراك قيد المراجعة بالفعل. يرجى انتظار مراجعة إدارة المنصة قبل إرسال طلب جديد.',
+            existing_request_id: existingPending.id,
+          },
+          409
+        );
+      }
+
       const body = await readJsonBody(request);
       const subscription = await evaluateTenantSubscription(db, tenantId, caps);
       const periodMonths = Math.max(1, Math.min(24, Math.floor(Number(body.period_months) || 1)));
-      const amount = parsePositiveNumber(body.amount, subscription.monthly_price * periodMonths);
+      const rawAmount = Number(body.amount);
+      const amount =
+        body.amount !== undefined && body.amount !== '' && Number.isFinite(rawAmount)
+          ? Math.round(rawAmount * 100) / 100
+          : subscription.monthly_price * periodMonths;
       const paymentMethod = cleanText(body.payment_method || 'vodafone_cash', 60) || 'vodafone_cash';
       const paymentDate = isValidIsoDate(body.payment_date) ? body.payment_date : getTodayIsoDate();
       const referenceNote = cleanText(body.reference_note, 300);
 
-      if (amount <= 0) {
+      if (!Number.isFinite(amount) || amount <= 0) {
         return json({error: 'يرجى إدخال مبلغ دفع صحيح أكبر من صفر.'}, 400);
       }
 
-      const ins = await db
-        .prepare(
-          `INSERT INTO subscription_payments (
-            tenant_id, subscription_id, amount, currency, payment_method, payment_date,
-            period_months, reference_note, status, submitted_by
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', ?)`
-        )
-        .bind(
+      let insertedId = 0;
+      try {
+        const ins = await db
+          .prepare(
+            `INSERT INTO subscription_payments (
+              tenant_id, subscription_id, amount, currency, payment_method, payment_date,
+              period_months, reference_note, status, submitted_by
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', ?)`
+          )
+          .bind(
+            tenantId,
+            subscription.id,
+            amount,
+            subscription.currency,
+            paymentMethod,
+            paymentDate,
+            periodMonths,
+            referenceNote,
+            user.id
+          )
+          .run();
+        insertedId = Number(ins.meta.last_row_id);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('UNIQUE') || msg.includes('idx_sub_payments_one_pending_per_tenant')) {
+          return json(
+            {
+              error:
+                'لديك طلب تجديد اشتراك قيد المراجعة بالفعل. يرجى انتظار مراجعة إدارة المنصة قبل إرسال طلب جديد.',
+            },
+            409
+          );
+        }
+        throw err;
+      }
+
+      if (caps.hasNotificationsTable) {
+        await db
+          .prepare(
+            `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
+             VALUES (?, 'admin', 'طلب تجديد اشتراك مؤسسة', ?, 'subscription_renewal', 'subscription_payment', ?)`
+          )
+          .bind(
+            caps.defaultTenantId,
+            `قدّمت مؤسسة "${user.tenant_name}" (${tenantId}) طلب تجديد لمدة ${periodMonths} شهر بمبلغ ${amount} ${subscription.currency}.`,
+            insertedId
+          )
+          .run();
+      }
+
+      if (caps.hasAuditLogsTable) {
+        await writeAuditLog(db, {
           tenantId,
-          subscription.id,
-          amount,
-          subscription.currency,
-          paymentMethod,
-          paymentDate,
-          periodMonths,
-          referenceNote,
-          user.id
-        )
-        .run();
-
-      await db
-        .prepare(
-          `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
-           VALUES (?, 'admin', 'طلب تجديد اشتراك مؤسسة', ?, 'subscription_renewal', 'tenant', ?)`
-        )
-        .bind(
-          caps.defaultTenantId,
-          `قدّمت مؤسسة "${user.tenant_name}" (${tenantId}) طلب تجديد لمدة ${periodMonths} شهر بمبلغ ${amount} ${subscription.currency}.`,
-          ins.meta.last_row_id
-        )
-        .run();
-
-      await writeAuditLog(db, {
-        tenantId,
-        userId: user.id,
-        action: 'TENANT_RENEWAL_REQUESTED',
-        entityType: 'subscription_payment',
-        entityId: ins.meta.last_row_id,
-        details: {amount, periodMonths, paymentMethod, paymentDate, referenceNote},
-        ipAddress: ip,
-      });
+          userId: user.id,
+          action: 'TENANT_RENEWAL_REQUESTED',
+          entityType: 'subscription_payment',
+          entityId: insertedId,
+          details: {amount, periodMonths, paymentMethod, paymentDate, referenceNote},
+          ipAddress: ip,
+        });
+      }
 
       return json(
         {
-          id: ins.meta.last_row_id,
+          id: insertedId,
+          tenant_id: tenantId,
           status: 'pending_review',
-          message: 'تم إرسال طلب تجديد الاشتراك بنجاح. سيتم تفعيل المؤسسة فور مراجعة وتأكيد الدفع من إدارة المنصة.',
+          amount,
+          currency: subscription.currency,
+          period_months: periodMonths,
+          payment_method: paymentMethod,
+          payment_date: paymentDate,
+          message:
+            'تم إرسال طلب تجديد الاشتراك بنجاح. سيتم تفعيل المؤسسة فور مراجعة وتأكيد الدفع من إدارة المنصة.',
         },
         201
       );
@@ -1885,7 +2003,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
       if (path === '/super-admin/overview' && method === 'GET') {
         const tenantFields = buildTenantSelectSql(caps, '');
-        const pendingTenantSlugExpr = caps.hasTenantSlug ? 't.slug' : 't.id';
+        const pendingTenantSlugExpr = caps.hasTenantSlug ? 'COALESCE(t.slug, sp.tenant_id)' : 'sp.tenant_id';
         const [tenantsRes, usersCount, studentsCount, revRow, pendingPaysRes, defaultPrice, trialDays, warningDays, currency, instructions] =
           await Promise.all([
             caps.hasTenantsTable
@@ -1896,6 +2014,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
                   phone: string;
                   email: string;
                   status: 'active' | 'suspended';
+                  subscription_plan?: string;
                   created_at: string;
                 }>()
               : Promise.resolve({
@@ -1907,6 +2026,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
                       phone: '',
                       email: '',
                       status: 'active' as const,
+                      subscription_plan: 'standard',
                       created_at: '',
                     },
                   ],
@@ -1921,12 +2041,12 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
             caps.hasSubscriptionPaymentsTable
               ? db
                   .prepare(
-                    `SELECT sp.*, t.name as tenant_name, ${pendingTenantSlugExpr} as tenant_slug, u.full_name as submitted_by_name
+                    `SELECT sp.*, COALESCE(t.name, sp.tenant_id) as tenant_name, ${pendingTenantSlugExpr} as tenant_slug, u.full_name as submitted_by_name
                      FROM subscription_payments sp
-                     JOIN tenants t ON t.id = sp.tenant_id
+                     LEFT JOIN tenants t ON t.id = sp.tenant_id
                      LEFT JOIN users u ON u.id = sp.submitted_by
                      WHERE sp.status = 'pending_review'
-                     ORDER BY sp.created_at DESC LIMIT 20`
+                     ORDER BY sp.created_at DESC LIMIT 50`
                   )
                   .all()
               : Promise.resolve({results: []}),
@@ -1964,6 +2084,11 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           }
         }
 
+        const normalizedPendingPayments = pendingPaysRes.results.map((p: Record<string, unknown>) => ({
+          ...p,
+          tenant_id: normalizeTenantId(p.tenant_id, caps.defaultTenantId),
+        }));
+
         return json({
           kpis: {
             totalTenants: tenantsRes.results.length,
@@ -1974,7 +2099,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
             totalUsers: usersCount?.c || 0,
             totalStudents: studentsCount?.c || 0,
             totalRevenue: revRow?.total || 0,
-            pendingPaymentsCount: pendingPaysRes.results.length,
+            pendingPaymentsCount: normalizedPendingPayments.length,
           },
           pricing: {
             default_monthly_price: parsePositiveNumber(defaultPrice, 300),
@@ -1984,7 +2109,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
             renewal_instructions: instructions,
           },
           expiringSoonTenants,
-          pendingPayments: pendingPaysRes.results,
+          pendingPayments: normalizedPendingPayments,
         });
       }
 
@@ -2132,6 +2257,10 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         if (caps.hasTenantStatus) {
           insertCols.push('status');
           insertVals.push('active');
+        }
+        if (caps.hasTenantSubscriptionPlan) {
+          insertCols.push('subscription_plan');
+          insertVals.push(planMode === 'active' ? 'monthly' : 'trial_7d');
         }
 
         const placeholders = insertCols.map(() => '?').join(', ');
@@ -2290,6 +2419,10 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         const email = body.email !== undefined ? cleanText(body.email, 140) : existing.email || '';
         const address = body.address !== undefined ? cleanText(body.address, 240) : existing.address || '';
         const status = body.status === 'suspended' ? 'suspended' : body.status === 'active' ? 'active' : existing.status || 'active';
+        const requestedPlan =
+          body.subscription_plan !== undefined || body.plan_name !== undefined
+            ? cleanPlanName(body.subscription_plan ?? body.plan_name, 'monthly')
+            : null;
 
         if (name.length < 2) return json({error: 'اسم المؤسسة غير صالح.'}, 400);
         if (caps.hasTenantSlug && (!slug || !/^[a-z0-9_-]{2,60}$/.test(slug))) {
@@ -2328,6 +2461,10 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           setClauses.push('status = ?');
           setParams.push(status);
         }
+        if (caps.hasTenantSubscriptionPlan && requestedPlan) {
+          setClauses.push('subscription_plan = ?');
+          setParams.push(requestedPlan);
+        }
         if (caps.hasTenantUpdatedAt) {
           setClauses.push(`updated_at = datetime('now')`);
         }
@@ -2341,28 +2478,44 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         if (body.name !== undefined) {
           await setSetting(db, 'center_name', name, targetTenantId, caps);
         }
-        if (caps.hasSubscriptionsTable && body.monthly_price !== undefined && body.monthly_price !== '') {
-          const price = parsePositiveNumber(body.monthly_price, 0);
-          if (price > 0) {
+        if (caps.hasSubscriptionsTable) {
+          const subUpdates: string[] = [];
+          const subParams: unknown[] = [];
+          if (body.monthly_price !== undefined && body.monthly_price !== '') {
+            const price = parsePositiveNumber(body.monthly_price, 0);
+            if (price > 0) {
+              subUpdates.push('monthly_price = ?');
+              subParams.push(price);
+            }
+          }
+          if (requestedPlan) {
+            subUpdates.push('plan_name = ?');
+            subParams.push(requestedPlan);
+          }
+          if (subUpdates.length > 0) {
+            if (caps.hasSubUpdatedAt) subUpdates.push(`updated_at = datetime('now')`);
+            subParams.push(targetTenantId);
             await db
               .prepare(
-                `UPDATE subscriptions SET monthly_price = ?, updated_at = datetime('now')
+                `UPDATE subscriptions SET ${subUpdates.join(', ')}
                  WHERE id = (SELECT id FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1)`
               )
-              .bind(price, targetTenantId)
+              .bind(...subParams)
               .run();
           }
         }
 
-        await writeAuditLog(db, {
-          tenantId: caps.defaultTenantId,
-          userId: user.id,
-          action: 'SUPER_ADMIN_UPDATE_TENANT',
-          entityType: 'tenant',
-          entityId: targetTenantId,
-          details: {name, slug: caps.hasTenantSlug ? slug : targetTenantId, status},
-          ipAddress: ip,
-        });
+        if (caps.hasAuditLogsTable) {
+          await writeAuditLog(db, {
+            tenantId: caps.defaultTenantId,
+            userId: user.id,
+            action: 'SUPER_ADMIN_UPDATE_TENANT',
+            entityType: 'tenant',
+            entityId: targetTenantId,
+            details: {name, slug: caps.hasTenantSlug ? slug : targetTenantId, status, subscription_plan: requestedPlan},
+            ipAddress: ip,
+          });
+        }
 
         return json({success: true, message: 'تم تحديث بيانات المؤسسة بنجاح.'});
       }
@@ -2473,7 +2626,10 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           return json({error: 'جدول الاشتراكات غير متوفر في قاعدة البيانات الحالية.'}, 503);
         }
         const targetTenantId = decodeURIComponent(m[1]).trim();
-        const tenantRow = await db.prepare('SELECT id, name FROM tenants WHERE id = ?').bind(targetTenantId).first<{id: string | number; name: string}>();
+        const tenantRow = await db
+          .prepare('SELECT id, name FROM tenants WHERE id = ?')
+          .bind(targetTenantId)
+          .first<{id: string | number; name: string}>();
         if (!tenantRow) return json({error: 'المؤسسة غير موجودة.'}, 404);
 
         const body = await readJsonBody(request);
@@ -2482,6 +2638,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           .bind(targetTenantId)
           .first<{
             id: number;
+            plan_name: string;
             status: string;
             monthly_price: number;
             currency: string;
@@ -2498,6 +2655,15 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         const explicitStatus = ['trial', 'active', 'expired', 'suspended'].includes(String(body.status))
           ? (String(body.status) as 'trial' | 'active' | 'expired' | 'suspended')
           : 'active';
+
+        if (targetTenantId === user.tenant_id && explicitStatus === 'suspended') {
+          return json({error: 'لا يمكنك إيقاف مؤسسة المالك الأساسية الحالية.'}, 400);
+        }
+
+        const planName = cleanPlanName(
+          body.plan_name ?? body.subscription_plan,
+          currentSub?.plan_name || (explicitStatus === 'trial' ? 'trial_7d' : 'monthly')
+        );
 
         const now = new Date();
         const existingEndMs = parseSqliteDateMs(currentSub?.current_period_end);
@@ -2519,47 +2685,100 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         const notes = cleanText(body.notes || 'تعديل/تمديد يدوي من صاحب المنصة', 300);
         let subId = currentSub?.id || 0;
 
+        const batchStmts: D1PreparedStatement[] = [];
         if (currentSub) {
-          await db
-            .prepare(
-              `UPDATE subscriptions
-               SET status = ?, monthly_price = ?, trial_ends_at = CASE WHEN ? = 'trial' THEN ? ELSE trial_ends_at END,
-                   current_period_end = ?, notes = ?, updated_at = datetime('now')
-               WHERE id = ?`
-            )
-            .bind(explicitStatus, monthlyPrice, explicitStatus, newEndSql, newEndSql, notes, currentSub.id)
-            .run();
+          const updFields = [
+            'plan_name = ?',
+            'status = ?',
+            'monthly_price = ?',
+            'current_period_end = ?',
+          ];
+          const updVals: unknown[] = [planName, explicitStatus, monthlyPrice, newEndSql];
+          if (caps.hasSubTrialEndsAt) {
+            updFields.push(`trial_ends_at = CASE WHEN ? = 'trial' THEN ? ELSE trial_ends_at END`);
+            updVals.push(explicitStatus, newEndSql);
+          }
+          if (caps.hasSubNotes) {
+            updFields.push('notes = ?');
+            updVals.push(notes);
+          }
+          if (caps.hasSubUpdatedAt) {
+            updFields.push(`updated_at = datetime('now')`);
+          }
+          updVals.push(currentSub.id);
+          batchStmts.push(
+            db.prepare(`UPDATE subscriptions SET ${updFields.join(', ')} WHERE id = ?`).bind(...updVals)
+          );
         } else {
-          const sIns = await db
-            .prepare(
-              `INSERT INTO subscriptions (tenant_id, plan_name, status, monthly_price, currency, current_period_start, current_period_end, notes)
-               VALUES (?, 'monthly', ?, ?, ?, datetime('now'), ?, ?)`
-            )
-            .bind(targetTenantId, explicitStatus, monthlyPrice, currency, newEndSql, notes)
-            .run();
-          subId = Number(sIns.meta.last_row_id);
+          batchStmts.push(
+            db
+              .prepare(
+                `INSERT INTO subscriptions (tenant_id, plan_name, status, monthly_price, currency, trial_ends_at, current_period_start, current_period_end, notes)
+                 VALUES (?, ?, ?, ?, ?, ?, datetime('now'), ?, ?)`
+              )
+              .bind(
+                targetTenantId,
+                planName,
+                explicitStatus,
+                monthlyPrice,
+                currency,
+                explicitStatus === 'trial' ? newEndSql : null,
+                newEndSql,
+                notes
+              )
+          );
         }
 
-        if ((explicitStatus === 'active' || explicitStatus === 'trial') && caps.hasTenantsTable && caps.hasTenantStatus) {
+        if (caps.hasTenantsTable) {
+          const tenantSets: string[] = [];
+          const tenantParams: unknown[] = [];
+          if (caps.hasTenantStatus && (explicitStatus === 'active' || explicitStatus === 'trial' || explicitStatus === 'suspended')) {
+            tenantSets.push('status = ?');
+            tenantParams.push(explicitStatus === 'suspended' ? 'suspended' : 'active');
+          }
+          if (caps.hasTenantSubscriptionPlan) {
+            tenantSets.push('subscription_plan = ?');
+            tenantParams.push(planName);
+          }
+          if (tenantSets.length > 0) {
+            if (caps.hasTenantUpdatedAt) tenantSets.push(`updated_at = datetime('now')`);
+            tenantParams.push(targetTenantId);
+            batchStmts.push(
+              db.prepare(`UPDATE tenants SET ${tenantSets.join(', ')} WHERE id = ?`).bind(...tenantParams)
+            );
+          }
+        }
+
+        const batchResults = (await db.batch(batchStmts)) as Array<{meta?: {last_row_id?: number}}>;
+        if (!currentSub && batchResults[0]?.meta?.last_row_id) {
+          subId = Number(batchResults[0].meta.last_row_id);
+        }
+
+        if (caps.hasNotificationsTable) {
           await db
             .prepare(
-              caps.hasTenantUpdatedAt
-                ? `UPDATE tenants SET status = 'active', updated_at = datetime('now') WHERE id = ?`
-                : `UPDATE tenants SET status = 'active' WHERE id = ?`
+              `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
+               VALUES (?, 'admin', 'تم تحديث اشتراك المؤسسة', ?, 'subscription_renewal', 'subscription', ?)`
             )
-            .bind(targetTenantId)
+            .bind(
+              targetTenantId,
+              `تم تحديث خطة الاشتراك إلى (${planName}) بحالة (${explicitStatus}) حتى ${newEndSql}.`,
+              subId || null
+            )
             .run();
         }
 
-        await writeAuditLog(db, {
-          tenantId: targetTenantId,
-          userId: user.id,
-          action: 'SUPER_ADMIN_EXTEND_SUBSCRIPTION',
-          entityType: 'subscription',
-          entityId: subId,
-          details: {targetTenantId, status: explicitStatus, newEndSql, monthlyPrice, notes},
-          ipAddress: ip,
-        });
+        if (caps.hasAuditLogsTable) {
+          await writeAuditLog(db, {
+            tenantId: targetTenantId,
+            userId: user.id,
+            action: 'SUPER_ADMIN_EXTEND_SUBSCRIPTION',
+            entityType: 'subscription',
+            entityId: subId,
+            details: {targetTenantId, planName, status: explicitStatus, newEndSql, monthlyPrice, notes},
+            ipAddress: ip,
+          });
+        }
 
         const updatedSub = await evaluateTenantSubscription(db, targetTenantId, caps);
         return json({success: true, subscription: updatedSub, message: 'تم تحديث وتمديد اشتراك المؤسسة بنجاح.'});
@@ -2567,7 +2786,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
       if (path === '/super-admin/subscriptions' && method === 'GET') {
         const tenantFields = buildTenantSelectSql(caps, '');
-        const paySlugExpr = caps.hasTenantSlug ? 't.slug' : 't.id';
+        const paySlugExpr = caps.hasTenantSlug ? 'COALESCE(t.slug, sp.tenant_id)' : 'sp.tenant_id';
         const [tenantsRes, paymentsRes] = await Promise.all([
           caps.hasTenantsTable
             ? db.prepare(`SELECT ${tenantFields} FROM tenants ORDER BY rowid DESC`).all<{
@@ -2576,15 +2795,16 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
                 slug: string | number;
                 phone: string;
                 status: 'active' | 'suspended';
+                subscription_plan?: string;
               }>()
             : Promise.resolve({results: []}),
           caps.hasSubscriptionPaymentsTable
             ? db
                 .prepare(
-                  `SELECT sp.*, t.name as tenant_name, ${paySlugExpr} as tenant_slug,
+                  `SELECT sp.*, COALESCE(t.name, sp.tenant_id) as tenant_name, ${paySlugExpr} as tenant_slug,
                           u1.full_name as submitted_by_name, u2.full_name as reviewed_by_name
                    FROM subscription_payments sp
-                   JOIN tenants t ON t.id = sp.tenant_id
+                   LEFT JOIN tenants t ON t.id = sp.tenant_id
                    LEFT JOIN users u1 ON u1.id = sp.submitted_by
                    LEFT JOIN users u2 ON u2.id = sp.reviewed_by
                    ORDER BY CASE WHEN sp.status = 'pending_review' THEN 0 ELSE 1 END, sp.created_at DESC
@@ -2603,7 +2823,11 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
             };
           })
         );
-        return json({subscriptions, payments: paymentsRes.results});
+        const normalizedPayments = paymentsRes.results.map((p: Record<string, unknown>) => ({
+          ...p,
+          tenant_id: normalizeTenantId(p.tenant_id, caps.defaultTenantId),
+        }));
+        return json({subscriptions, payments: normalizedPayments});
       }
 
       if (path === '/super-admin/payments' && method === 'POST') {
@@ -2621,14 +2845,18 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         if (!targetTenantId || amount <= 0) {
           return json({error: 'يرجى تحديد المؤسسة وإدخال مبلغ دفع صحيح.'}, 400);
         }
-        const tenantRow = await db.prepare('SELECT id, name FROM tenants WHERE id = ?').bind(targetTenantId).first<{id: string | number; name: string}>();
+        const tenantRow = await db
+          .prepare('SELECT id, name FROM tenants WHERE id = ?')
+          .bind(targetTenantId)
+          .first<{id: string | number; name: string}>();
         if (!tenantRow) return json({error: 'المؤسسة غير موجودة.'}, 404);
 
         const currentSub = await db
           .prepare('SELECT * FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1')
           .bind(targetTenantId)
-          .first<{id: number; monthly_price: number; currency: string; current_period_end: string}>();
+          .first<{id: number; plan_name: string; monthly_price: number; currency: string; current_period_end: string}>();
 
+        const planName = cleanPlanName(body.plan_name ?? body.subscription_plan, currentSub?.plan_name || 'monthly');
         const currency = currentSub?.currency || (await getPlatformSetting(db, 'currency', 'EGP', caps)) || 'EGP';
         const now = new Date();
         const existingEndMs = parseSqliteDateMs(currentSub?.current_period_end);
@@ -2639,62 +2867,84 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         if (currentSub) {
           await db
             .prepare(
-              `UPDATE subscriptions SET status = 'active', current_period_end = ?, updated_at = datetime('now') WHERE id = ?`
+              caps.hasSubUpdatedAt
+                ? `UPDATE subscriptions SET plan_name = ?, status = 'active', current_period_end = ?, updated_at = datetime('now') WHERE id = ?`
+                : `UPDATE subscriptions SET plan_name = ?, status = 'active', current_period_end = ? WHERE id = ?`
             )
-            .bind(newEndSql, currentSub.id)
+            .bind(planName, newEndSql, currentSub.id)
             .run();
         } else {
           const sIns = await db
             .prepare(
               `INSERT INTO subscriptions (tenant_id, plan_name, status, monthly_price, currency, current_period_start, current_period_end)
-               VALUES (?, 'monthly', 'active', ?, ?, datetime('now'), ?)`
+               VALUES (?, ?, 'active', ?, ?, datetime('now'), ?)`
             )
-            .bind(targetTenantId, amount / periodMonths, currency, newEndSql)
+            .bind(targetTenantId, planName, Math.round((amount / periodMonths) * 100) / 100, currency, newEndSql)
             .run();
           subId = Number(sIns.meta.last_row_id);
         }
 
-        const pIns = await db
-          .prepare(
-            `INSERT INTO subscription_payments (
-              tenant_id, subscription_id, amount, currency, payment_method, payment_date,
-              period_months, reference_note, status, submitted_by, reviewed_by, reviewed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, datetime('now'))`
-          )
-          .bind(targetTenantId, subId, amount, currency, paymentMethod, paymentDate, periodMonths, referenceNote, user.id, user.id)
-          .run();
-
-        if (caps.hasTenantsTable && caps.hasTenantStatus) {
-          await db
+        const directBatch: D1PreparedStatement[] = [
+          db
             .prepare(
-              caps.hasTenantUpdatedAt
-                ? `UPDATE tenants SET status = 'active', updated_at = datetime('now') WHERE id = ?`
-                : `UPDATE tenants SET status = 'active' WHERE id = ?`
+              `INSERT INTO subscription_payments (
+                tenant_id, subscription_id, amount, currency, payment_method, payment_date,
+                period_months, reference_note, status, submitted_by, reviewed_by, reviewed_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, datetime('now'))`
             )
-            .bind(targetTenantId)
-            .run();
-        }
-        await db
-          .prepare(
-            `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
-             VALUES (?, 'admin', 'تم تجديد اشتراك المؤسسة', ?, 'subscription_renewal', 'subscription', ?)`
-          )
-          .bind(targetTenantId, `تم تسجيل وتأكيد دفعة اشتراك بمبلغ ${amount} ${currency} وتمديد الاشتراك لمدة ${periodMonths} شهر.`, subId)
-          .run();
+            .bind(targetTenantId, subId, amount, currency, paymentMethod, paymentDate, periodMonths, referenceNote, user.id, user.id),
+        ];
 
-        await writeAuditLog(db, {
-          tenantId: targetTenantId,
-          userId: user.id,
-          action: 'SUPER_ADMIN_RECORD_SUBSCRIPTION_PAYMENT',
-          entityType: 'subscription_payment',
-          entityId: pIns.meta.last_row_id,
-          details: {targetTenantId, amount, periodMonths, paymentMethod, newEndSql},
-          ipAddress: ip,
-        });
+        if (caps.hasTenantsTable) {
+          const tSets: string[] = [];
+          const tParams: unknown[] = [];
+          if (caps.hasTenantStatus) {
+            tSets.push(`status = 'active'`);
+          }
+          if (caps.hasTenantSubscriptionPlan) {
+            tSets.push('subscription_plan = ?');
+            tParams.push(planName);
+          }
+          if (tSets.length > 0) {
+            if (caps.hasTenantUpdatedAt) tSets.push(`updated_at = datetime('now')`);
+            tParams.push(targetTenantId);
+            directBatch.push(db.prepare(`UPDATE tenants SET ${tSets.join(', ')} WHERE id = ?`).bind(...tParams));
+          }
+        }
+
+        if (caps.hasNotificationsTable) {
+          directBatch.push(
+            db
+              .prepare(
+                `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
+                 VALUES (?, 'admin', 'تم تجديد اشتراك المؤسسة', ?, 'subscription_renewal', 'subscription', ?)`
+              )
+              .bind(
+                targetTenantId,
+                `تم تسجيل وتأكيد دفعة اشتراك بمبلغ ${amount} ${currency} وتمديد الاشتراك لمدة ${periodMonths} شهر.`,
+                subId
+              )
+          );
+        }
+
+        const directResults = (await db.batch(directBatch)) as Array<{meta?: {last_row_id?: number}}>;
+        const paymentId = Number(directResults[0]?.meta?.last_row_id || 0);
+
+        if (caps.hasAuditLogsTable) {
+          await writeAuditLog(db, {
+            tenantId: targetTenantId,
+            userId: user.id,
+            action: 'SUPER_ADMIN_RECORD_SUBSCRIPTION_PAYMENT',
+            entityType: 'subscription_payment',
+            entityId: paymentId,
+            details: {targetTenantId, planName, amount, periodMonths, paymentMethod, newEndSql},
+            ipAddress: ip,
+          });
+        }
 
         return json(
           {
-            id: pIns.meta.last_row_id,
+            id: paymentId,
             subscription: await evaluateTenantSubscription(db, targetTenantId, caps),
             message: `تم تسجيل الدفعة وتفعيل اشتراك "${tenantRow.name}" لمدة ${periodMonths} شهر بنجاح.`,
           },
@@ -2707,8 +2957,15 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           return json({error: 'جداول اشتراكات ومدفوعات المنصة غير متوفرة في قاعدة البيانات الحالية.'}, 503);
         }
         const payId = Number(m[1]);
+        if (!Number.isInteger(payId) || payId <= 0) {
+          return json({error: 'معرّف طلب الدفع غير صالح.'}, 400);
+        }
+
         const body = await readJsonBody(request);
-        const action = body.action === 'reject' ? 'reject' : 'approve';
+        if (body.action !== 'approve' && body.action !== 'reject') {
+          return json({error: 'إجراء المراجعة غير صالح (يجب أن يكون approve أو reject).'}, 400);
+        }
+        const action: 'approve' | 'reject' = body.action;
         const rejectionReason = cleanText(body.rejection_reason, 300);
 
         const payRow = await db
@@ -2725,119 +2982,184 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           }>();
         if (!payRow) return json({error: 'طلب الدفع غير موجود.'}, 404);
         if (payRow.status !== 'pending_review') {
-          return json({error: 'تمت مراجعة هذا الطلب مسبقاً.'}, 400);
+          return json({error: 'تمت مراجعة هذا الطلب مسبقاً.'}, 409);
         }
         const payTenantId = normalizeTenantId(payRow.tenant_id, caps.defaultTenantId);
 
         if (action === 'reject') {
-          await db
-            .prepare(
-              `UPDATE subscription_payments
-               SET status = 'rejected', rejection_reason = ?, reviewed_by = ?, reviewed_at = datetime('now')
-               WHERE id = ?`
-            )
-            .bind(rejectionReason, user.id, payId)
-            .run();
-          await db
-            .prepare(
-              `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
-               VALUES (?, 'admin', 'تم رفض طلب تجديد الاشتراك', ?, 'subscription_renewal', 'subscription_payment', ?)`
-            )
-            .bind(
-              payTenantId,
-              rejectionReason ? `تم رفض طلب التجديد. السبب: ${rejectionReason}` : 'تم رفض طلب تجديد الاشتراك. يرجى مراجعة إدارة المنصة.',
-              payId
-            )
-            .run();
-          await writeAuditLog(db, {
-            tenantId: payTenantId,
-            userId: user.id,
-            action: 'SUPER_ADMIN_REJECT_PAYMENT',
-            entityType: 'subscription_payment',
-            entityId: payId,
-            details: {rejectionReason},
-            ipAddress: ip,
+          // Reject atomically while preserving the payment record (never delete)
+          const rejectStmts: D1PreparedStatement[] = [
+            db
+              .prepare(
+                caps.hasSubPayRejectionReason
+                  ? `UPDATE subscription_payments
+                     SET status = 'rejected', rejection_reason = ?, reviewed_by = ?, reviewed_at = datetime('now')
+                     WHERE id = ? AND status = 'pending_review'`
+                  : `UPDATE subscription_payments
+                     SET status = 'rejected', reviewed_by = ?, reviewed_at = datetime('now')
+                     WHERE id = ? AND status = 'pending_review'`
+              )
+              .bind(...(caps.hasSubPayRejectionReason ? [rejectionReason, user.id, payId] : [user.id, payId])),
+          ];
+          if (caps.hasNotificationsTable) {
+            rejectStmts.push(
+              db
+                .prepare(
+                  `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
+                   VALUES (?, 'admin', 'تم رفض طلب تجديد الاشتراك', ?, 'subscription_renewal', 'subscription_payment', ?)`
+                )
+                .bind(
+                  payTenantId,
+                  rejectionReason
+                    ? `تم رفض طلب التجديد. السبب: ${rejectionReason}`
+                    : 'تم رفض طلب تجديد الاشتراك. يرجى مراجعة إدارة المنصة.',
+                  payId
+                )
+            );
+          }
+
+          const rejRes = (await db.batch(rejectStmts)) as Array<{meta?: {changes?: number}}>;
+          if (!rejRes[0]?.meta?.changes) {
+            return json({error: 'تمت مراجعة هذا الطلب مسبقاً.'}, 409);
+          }
+
+          if (caps.hasAuditLogsTable) {
+            await writeAuditLog(db, {
+              tenantId: payTenantId,
+              userId: user.id,
+              action: 'SUPER_ADMIN_REJECT_PAYMENT',
+              entityType: 'subscription_payment',
+              entityId: payId,
+              details: {rejectionReason},
+              ipAddress: ip,
+            });
+          }
+          return json({
+            success: true,
+            status: 'rejected',
+            message: 'تم رفض طلب الدفع مع الاحتفاظ بسجل الطلب.',
           });
-          return json({success: true, message: 'تم رفض طلب الدفع.'});
         }
 
-        // Approve and extend subscription without losing any tenant data
+        // Approve and extend subscription atomically in a single batch transaction without losing any tenant data
         const currentSub = await db
           .prepare('SELECT * FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1')
           .bind(payTenantId)
-          .first<{id: number; current_period_end: string; monthly_price: number; currency: string}>();
+          .first<{
+            id: number;
+            plan_name: string;
+            current_period_end: string;
+            monthly_price: number;
+            currency: string;
+          }>();
 
+        const planName = cleanPlanName(body.plan_name ?? body.subscription_plan, currentSub?.plan_name || 'monthly');
         const now = new Date();
         const existingEndMs = parseSqliteDateMs(currentSub?.current_period_end);
         const anchor = existingEndMs > now.getTime() ? new Date(existingEndMs) : now;
         const newEndSql = toSqliteUtc(addMonthsToDate(anchor, payRow.period_months));
+        const derivedMonthlyPrice =
+          currentSub?.monthly_price ?? Math.max(1, Math.round((payRow.amount / Math.max(1, payRow.period_months)) * 100) / 100);
 
         const stmts: D1PreparedStatement[] = [
           db
             .prepare(
               `UPDATE subscription_payments
                SET status = 'approved', reviewed_by = ?, reviewed_at = datetime('now')
-               WHERE id = ?`
+               WHERE id = ? AND status = 'pending_review'`
             )
             .bind(user.id, payId),
         ];
 
-        if (caps.hasTenantsTable && caps.hasTenantStatus) {
-          stmts.push(
-            db
-              .prepare(
-                caps.hasTenantUpdatedAt
-                  ? `UPDATE tenants SET status = 'active', updated_at = datetime('now') WHERE id = ?`
-                  : `UPDATE tenants SET status = 'active' WHERE id = ?`
-              )
-              .bind(payTenantId)
-          );
-        }
-
+        const subStmtIndex = stmts.length;
         if (currentSub) {
           stmts.push(
             db
               .prepare(
-                `UPDATE subscriptions SET status = 'active', current_period_end = ?, updated_at = datetime('now') WHERE id = ?`
+                caps.hasSubUpdatedAt
+                  ? `UPDATE subscriptions SET plan_name = ?, status = 'active', current_period_end = ?, updated_at = datetime('now') WHERE id = ?`
+                  : `UPDATE subscriptions SET plan_name = ?, status = 'active', current_period_end = ? WHERE id = ?`
               )
-              .bind(newEndSql, currentSub.id)
+              .bind(planName, newEndSql, currentSub.id)
           );
         } else {
           stmts.push(
             db
               .prepare(
-                `INSERT INTO subscriptions (tenant_id, plan_name, status, monthly_price, currency, current_period_start, current_period_end)
-                 VALUES (?, 'monthly', 'active', ?, ?, datetime('now'), ?)`
+                `INSERT INTO subscriptions (tenant_id, plan_name, status, monthly_price, currency, current_period_start, current_period_end, notes)
+                 VALUES (?, ?, 'active', ?, ?, datetime('now'), ?, ?)`
               )
-              .bind(payTenantId, payRow.amount / payRow.period_months, payRow.currency, newEndSql)
+              .bind(
+                payTenantId,
+                planName,
+                derivedMonthlyPrice,
+                payRow.currency || 'EGP',
+                newEndSql,
+                `تفعيل بعد اعتماد طلب التجديد #${payId}`
+              )
           );
         }
-        await db.batch(stmts);
 
-        await db
-          .prepare(
-            `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
-             VALUES (?, 'admin', 'تم تفعيل تجديد الاشتراك بنجاح', ?, 'subscription_renewal', 'subscription_payment', ?)`
-          )
-          .bind(
-            payTenantId,
-            `تم اعتماد دفعة الاشتراك بمبلغ ${payRow.amount} ${payRow.currency} وتمديد الاشتراك لمدة ${payRow.period_months} شهر.`,
-            payId
-          )
-          .run();
+        if (caps.hasTenantsTable) {
+          const tSets: string[] = [];
+          const tParams: unknown[] = [];
+          if (caps.hasTenantStatus) {
+            tSets.push(`status = 'active'`);
+          }
+          if (caps.hasTenantSubscriptionPlan) {
+            tSets.push('subscription_plan = ?');
+            tParams.push(planName);
+          }
+          if (tSets.length > 0) {
+            if (caps.hasTenantUpdatedAt) tSets.push(`updated_at = datetime('now')`);
+            tParams.push(payTenantId);
+            stmts.push(db.prepare(`UPDATE tenants SET ${tSets.join(', ')} WHERE id = ?`).bind(...tParams));
+          }
+        }
 
-        await writeAuditLog(db, {
-          tenantId: payTenantId,
-          userId: user.id,
-          action: 'SUPER_ADMIN_APPROVE_PAYMENT',
-          entityType: 'subscription_payment',
-          entityId: payId,
-          details: {amount: payRow.amount, periodMonths: payRow.period_months, newEndSql},
-          ipAddress: ip,
-        });
+        if (caps.hasNotificationsTable) {
+          stmts.push(
+            db
+              .prepare(
+                `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
+                 VALUES (?, 'admin', 'تم تفعيل تجديد الاشتراك بنجاح', ?, 'subscription_renewal', 'subscription_payment', ?)`
+              )
+              .bind(
+                payTenantId,
+                `تم اعتماد دفعة الاشتراك بمبلغ ${payRow.amount} ${payRow.currency} وتمديد الاشتراك لمدة ${payRow.period_months} شهر.`,
+                payId
+              )
+          );
+        }
+
+        const approveRes = (await db.batch(stmts)) as Array<{meta?: {changes?: number; last_row_id?: number}}>;
+        if (!approveRes[0]?.meta?.changes) {
+          return json({error: 'تمت مراجعة هذا الطلب مسبقاً.'}, 409);
+        }
+
+        const linkedSubId = currentSub?.id || Number(approveRes[subStmtIndex]?.meta?.last_row_id || 0);
+        if (caps.hasSubPaySubscriptionId && linkedSubId > 0 && payRow.subscription_id !== linkedSubId) {
+          await db
+            .prepare('UPDATE subscription_payments SET subscription_id = ? WHERE id = ?')
+            .bind(linkedSubId, payId)
+            .run();
+        }
+
+        if (caps.hasAuditLogsTable) {
+          await writeAuditLog(db, {
+            tenantId: payTenantId,
+            userId: user.id,
+            action: 'SUPER_ADMIN_APPROVE_PAYMENT',
+            entityType: 'subscription_payment',
+            entityId: payId,
+            details: {amount: payRow.amount, periodMonths: payRow.period_months, planName, newEndSql, subscriptionId: linkedSubId},
+            ipAddress: ip,
+          });
+        }
 
         return json({
           success: true,
+          status: 'approved',
           subscription: await evaluateTenantSubscription(db, payTenantId, caps),
           message: 'تم اعتماد الدفع وتفعيل اشتراك المؤسسة بنجاح.',
         });

@@ -123,6 +123,8 @@ export const TenantSubscriptionModule: React.FC<Props> = ({onSubscriptionRefresh
   const endDateDisplay =
     sub?.status === 'trial' && sub.trial_ends_at ? sub.trial_ends_at : sub?.current_period_end;
   const currencyLabel = sub?.currency === 'EGP' ? 'ج.م' : sub?.currency || 'ج.م';
+  const pendingRequest = payments.find((p) => p.status === 'pending_review') || null;
+  const isUnlimitedActive = Boolean(sub && sub.effective_status === 'active' && !endDateDisplay);
 
   return (
     <div className="space-y-6">
@@ -215,10 +217,14 @@ export const TenantSubscriptionModule: React.FC<Props> = ({onSubscriptionRefresh
               <Clock className="w-4 h-4 text-sky-400" />
             </div>
             <p className="mt-2.5 font-mono-num text-2xl font-bold text-white">
-              {sub.days_remaining > 0 ? `${sub.days_remaining} يوم` : '0 يوم'}
+              {isUnlimitedActive ? 'مفعّل' : sub.days_remaining > 0 ? `${sub.days_remaining} يوم` : '0 يوم'}
             </p>
             <p className="mt-1 text-[11px] text-slate-400">
-              {sub.effective_status === 'trial' ? 'ضمن الفترة التجريبية المجانية' : 'مدة الاشتراك الحالية'}
+              {isUnlimitedActive
+                ? 'حساب نشط دون تاريخ انتهاء محدد'
+                : sub.effective_status === 'trial'
+                  ? 'ضمن الفترة التجريبية المجانية'
+                  : 'مدة الاشتراك الحالية'}
             </p>
           </div>
 
@@ -228,10 +234,10 @@ export const TenantSubscriptionModule: React.FC<Props> = ({onSubscriptionRefresh
               <CalendarClock className="w-4 h-4 text-violet-400" />
             </div>
             <p className="mt-2.5 font-mono-num text-sm font-bold text-white">
-              {formatTimeArabic(endDateDisplay)}
+              {endDateDisplay ? formatTimeArabic(endDateDisplay) : isUnlimitedActive ? 'غير محدد (نشط)' : '—'}
             </p>
             <p className="mt-1 text-[11px] text-slate-400">
-              بداية الفترة: {formatTimeArabic(sub.current_period_start)}
+              بداية الفترة: {sub.current_period_start ? formatTimeArabic(sub.current_period_start) : '—'}
             </p>
           </div>
 
@@ -262,6 +268,22 @@ export const TenantSubscriptionModule: React.FC<Props> = ({onSubscriptionRefresh
               بعد تحويل قيمة الاشتراك، سجّل بيانات التحويل ليقوم صاحب المنصة بالمراجعة وتمديد الاشتراك فوراً.
             </p>
           </div>
+
+          {pendingRequest && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-950/30 p-3.5 text-xs text-amber-100 leading-relaxed flex items-start gap-2.5">
+              <Clock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-bold text-amber-200 block mb-0.5">
+                  يوجد طلب تجديد قيد المراجعة حالياً (#{pendingRequest.id})
+                </span>
+                تم إرسال طلب بمبلغ{' '}
+                <span className="font-mono-num font-bold">
+                  {formatEGP(pendingRequest.amount, pendingRequest.currency === 'EGP' ? 'ج.م' : pendingRequest.currency)}
+                </span>{' '}
+                لمدة {pendingRequest.period_months} شهر بتاريخ {pendingRequest.payment_date}. لا يمكن إرسال طلب جديد قبل انتهاء مراجعة هذا الطلب.
+              </div>
+            </div>
+          )}
 
           {sub?.renewal_instructions && (
             <div className="rounded-xl border border-violet-500/30 bg-violet-950/25 p-3.5 text-xs text-violet-100 leading-relaxed">
@@ -348,11 +370,17 @@ export const TenantSubscriptionModule: React.FC<Props> = ({onSubscriptionRefresh
 
           <button
             type="submit"
-            disabled={submitting}
-            className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-l from-violet-600 to-indigo-600 px-5 py-2.5 text-sm font-bold text-white hover:from-violet-500 hover:to-indigo-500 disabled:opacity-50 transition-all"
+            disabled={submitting || Boolean(pendingRequest)}
+            className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-l from-violet-600 to-indigo-600 px-5 py-2.5 text-sm font-bold text-white hover:from-violet-500 hover:to-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed transition-all"
           >
             <Send className="w-4 h-4" />
-            <span>{submitting ? 'جاري الإرسال...' : 'إرسال طلب التجديد للمراجعة'}</span>
+            <span>
+              {submitting
+                ? 'جاري الإرسال...'
+                : pendingRequest
+                  ? 'يوجد طلب قيد المراجعة حالياً'
+                  : 'إرسال طلب التجديد للمراجعة'}
+            </span>
           </button>
         </form>
 

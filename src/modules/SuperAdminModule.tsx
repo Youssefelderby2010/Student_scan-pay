@@ -122,8 +122,13 @@ export const SuperAdminModule: React.FC = () => {
   // Extend subscription inside detail
   const [extendMonths, setExtendMonths] = useState('1');
   const [extendStatus, setExtendStatus] = useState<'active' | 'trial' | 'expired' | 'suspended'>('active');
+  const [extendPlanName, setExtendPlanName] = useState('monthly');
   const [extendNotes, setExtendNotes] = useState('');
   const [extendingSub, setExtendingSub] = useState(false);
+
+  // Inline payment rejection reason
+  const [rejectingPaymentId, setRejectingPaymentId] = useState<number | null>(null);
+  const [rejectReasonInput, setRejectReasonInput] = useState('');
 
   // Add additional tenant admin inside detail
   const [extraAdminName, setExtraAdminName] = useState('');
@@ -179,6 +184,7 @@ export const SuperAdminModule: React.FC = () => {
       setEditEmail(res.tenant.email || '');
       setEditAddress(res.tenant.address || '');
       setEditPrice(String(res.subscription.monthly_price));
+      setExtendPlanName(res.subscription.plan_name || 'monthly');
       setExtendStatus(res.subscription.effective_status === 'trial' ? 'active' : 'active');
     } catch (err) {
       setBanner({
@@ -328,6 +334,7 @@ export const SuperAdminModule: React.FC = () => {
           body: {
             extend_months: Number(extendMonths) || 1,
             status: extendStatus,
+            plan_name: extendPlanName,
             monthly_price: editPrice ? Number(editPrice) : undefined,
             notes: extendNotes || undefined,
           },
@@ -417,17 +424,27 @@ export const SuperAdminModule: React.FC = () => {
     }
   };
 
-  const handleReviewPayment = async (paymentId: number, action: 'approve' | 'reject') => {
+  const handleReviewPayment = async (
+    paymentId: number,
+    action: 'approve' | 'reject',
+    customReason?: string
+  ) => {
     setBanner(null);
     try {
+      const reason =
+        action === 'reject'
+          ? (customReason && customReason.trim()) || 'لم يتم التحقق من التحويل، يرجى التواصل مع إدارة المنصة.'
+          : '';
       const res = await apiRequest<{message: string}>(`/api/super-admin/payments/${paymentId}/review`, {
         method: 'POST',
         body: {
           action,
-          rejection_reason: action === 'reject' ? 'لم يتم التحقق من التحويل، يرجى التواصل مع إدارة المنصة.' : '',
+          rejection_reason: reason,
         },
       });
       setBanner({type: 'success', text: res.message});
+      setRejectingPaymentId(null);
+      setRejectReasonInput('');
       await loadAll();
       if (selectedTenantId) loadTenantDetail(selectedTenantId);
     } catch (err) {
@@ -1286,27 +1303,68 @@ export const SuperAdminModule: React.FC = () => {
                           <span className="font-semibold text-emerald-400">معتمد</span>
                         )}
                         {p.status === 'rejected' && (
-                          <span className="font-semibold text-rose-400">مرفوض</span>
+                          <div>
+                            <span className="font-semibold text-rose-400">مرفوض</span>
+                            {p.rejection_reason && (
+                              <div className="text-[10px] text-rose-300/80 max-w-[160px] whitespace-normal mt-0.5">
+                                {p.rejection_reason}
+                              </div>
+                            )}
+                          </div>
                         )}
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap">
                         {p.status === 'pending_review' ? (
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => handleReviewPayment(p.id, 'approve')}
-                              className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-500"
-                            >
-                              اعتماد وتمديد
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleReviewPayment(p.id, 'reject')}
-                              className="rounded-lg border border-rose-500/40 bg-rose-950/35 px-2.5 py-1 text-[11px] font-bold text-rose-200 hover:bg-rose-900/50"
-                            >
-                              رفض
-                            </button>
-                          </div>
+                          rejectingPaymentId === p.id ? (
+                            <div className="flex flex-col gap-1.5 min-w-[200px]">
+                              <input
+                                type="text"
+                                placeholder="سبب الرفض (اختياري)..."
+                                value={rejectReasonInput}
+                                onChange={(e) => setRejectReasonInput(e.target.value)}
+                                className="rounded-lg border border-rose-500/40 bg-[#080E20] px-2.5 py-1 text-[11px] text-white"
+                              />
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleReviewPayment(p.id, 'reject', rejectReasonInput)}
+                                  className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-rose-500"
+                                >
+                                  تأكيد الرفض
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRejectingPaymentId(null);
+                                    setRejectReasonInput('');
+                                  }}
+                                  className="rounded-lg border border-slate-700 px-2 py-1 text-[11px] text-slate-300"
+                                >
+                                  إلغاء
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleReviewPayment(p.id, 'approve')}
+                                className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-500"
+                              >
+                                اعتماد وتمديد
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRejectingPaymentId(p.id);
+                                  setRejectReasonInput('');
+                                }}
+                                className="rounded-lg border border-rose-500/40 bg-rose-950/35 px-2.5 py-1 text-[11px] font-bold text-rose-200 hover:bg-rose-900/50"
+                              >
+                                رفض
+                              </button>
+                            </div>
+                          )
                         ) : (
                           <span className="text-[11px] text-slate-500">
                             {p.reviewed_by_name ? `بواسطة ${p.reviewed_by_name}` : '—'}
@@ -1482,24 +1540,39 @@ export const SuperAdminModule: React.FC = () => {
                     <h4 className="text-xs font-bold text-white border-b border-slate-800 pb-2">
                       تمديد أو تعديل حالة الاشتراك يدوياً
                     </h4>
-                    <div className="grid grid-cols-2 gap-2.5">
+                    <div className="grid grid-cols-3 gap-2">
                       <div>
-                        <label className="block text-[11px] text-slate-400 mb-1">تمديد لمدة (أشهر)</label>
+                        <label className="block text-[11px] text-slate-400 mb-1">تمديد (أشهر)</label>
                         <input
                           type="number"
                           min="1"
                           max="36"
                           value={extendMonths}
                           onChange={(e) => setExtendMonths(e.target.value)}
-                          className="w-full rounded-lg border border-slate-700 bg-[#060A17] px-3 py-2 text-xs font-mono-num text-white"
+                          className="w-full rounded-lg border border-slate-700 bg-[#060A17] px-2.5 py-2 text-xs font-mono-num text-white"
                         />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">الخطة</label>
+                        <select
+                          value={extendPlanName}
+                          onChange={(e) => setExtendPlanName(e.target.value)}
+                          className="w-full rounded-lg border border-slate-700 bg-[#060A17] px-2 py-2 text-xs text-white"
+                        >
+                          <option value="monthly">شهري (monthly)</option>
+                          <option value="quarterly">ربع سنوي (quarterly)</option>
+                          <option value="annual">سنوي (annual)</option>
+                          <option value="enterprise">مؤسسات (enterprise)</option>
+                          <option value="standard">أساسي (standard)</option>
+                          <option value="trial_7d">تجريبي (trial_7d)</option>
+                        </select>
                       </div>
                       <div>
                         <label className="block text-[11px] text-slate-400 mb-1">الحالة الجديدة</label>
                         <select
                           value={extendStatus}
                           onChange={(e) => setExtendStatus(e.target.value as typeof extendStatus)}
-                          className="w-full rounded-lg border border-slate-700 bg-[#060A17] px-3 py-2 text-xs text-white"
+                          className="w-full rounded-lg border border-slate-700 bg-[#060A17] px-2 py-2 text-xs text-white"
                         >
                           <option value="active">نشط (Active)</option>
                           <option value="trial">تجريبي (Trial)</option>
