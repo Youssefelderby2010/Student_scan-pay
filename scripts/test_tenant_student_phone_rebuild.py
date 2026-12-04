@@ -162,6 +162,45 @@ def test_legacy_constraint_and_rebuild() -> None:
     db.close()
 
 
+
+def test_d1_deferred_foreign_keys_do_not_make_parent_drop_safe() -> None:
+    """Model D1's documented FK-on + deferred-check behavior with RESTRICT children."""
+    db = sqlite3.connect(":memory:")
+    db.execute("PRAGMA foreign_keys = ON")
+    db.executescript(
+        """
+        CREATE TABLE students (
+          id INTEGER PRIMARY KEY,
+          phone TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE child_rows (
+          id INTEGER PRIMARY KEY,
+          student_id INTEGER NOT NULL
+            REFERENCES students(id) ON DELETE RESTRICT
+        );
+        INSERT INTO students(id, phone) VALUES (1, '01000000000');
+        INSERT INTO child_rows(id, student_id) VALUES (1, 1);
+        """
+    )
+    db.execute("PRAGMA defer_foreign_keys = ON")
+    db.execute(
+        "CREATE TABLE students_new (id INTEGER PRIMARY KEY, phone TEXT NOT NULL)"
+    )
+    db.execute("INSERT INTO students_new SELECT * FROM students")
+
+    # SQLite RESTRICT actions are immediate even with deferred FK checks.
+    # This is the key reason not to ship a parent-only rebuild as a D1 migration.
+    try:
+        db.execute("DROP TABLE students")
+    except sqlite3.IntegrityError as error:
+        assert "FOREIGN KEY" in str(error).upper()
+    else:
+        raise AssertionError(
+            "Expected DROP TABLE to be blocked by the dependent RESTRICT foreign key"
+        )
+    finally:
+        db.close()
+
 if __name__ == "__main__":
     test_legacy_constraint_and_rebuild()
     print("PASS: legacy constraint, tenant-scoped uniqueness, dependent rows, foreign keys")
