@@ -15,6 +15,7 @@ import {
   Users,
 } from 'lucide-react';
 import React, {useState} from 'react';
+import {AppFooter} from '../components/AppFooter';
 import {PWAInstallButton} from '../components/PWAInstallButton';
 import {ApiError, apiRequest, setAuthToken} from '../lib/api';
 import type {AuthUser} from '../types';
@@ -197,25 +198,25 @@ export const LoginPage: React.FC<Props> = ({
   return (
     <div className="min-h-screen bg-[#070B19] text-[#F1F5F9] flex flex-col">
       {/* Top Bar */}
-      <header className="border-b border-slate-800/80 bg-[#0B1124]/90 px-4 sm:px-8 py-4">
-        <div className="mx-auto max-w-6xl flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-lg bg-violet-600/20 border border-violet-500/40 flex items-center justify-center">
-              <QrCode className="w-5 h-5 text-violet-400" />
+      <header className="border-b border-slate-800/80 bg-[#0B1124]/90 px-3.5 sm:px-6 lg:px-8 py-2.5 sm:py-3.5">
+        <div className="mx-auto max-w-6xl flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg bg-violet-600/20 border border-violet-500/40 flex items-center justify-center shrink-0">
+              <QrCode className="w-4 h-4 sm:w-5 sm:h-5 text-violet-400" />
             </div>
-            <span className="font-display text-lg font-bold text-white whitespace-nowrap">
+            <span className="font-display text-base sm:text-lg font-bold text-white whitespace-nowrap truncate">
               {centerName}
             </span>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
             <PWAInstallButton compact />
             {registrationOpen && !needsInitialSetup && (
               <button
                 type="button"
                 onClick={onGoRegister}
-                className="inline-flex items-center gap-2 rounded-lg bg-violet-600 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-500 transition-colors whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 sm:gap-2 rounded-lg bg-violet-600 px-3 sm:px-4 py-2 text-xs font-semibold text-white hover:bg-violet-500 transition-colors whitespace-nowrap"
               >
-                <UserPlus className="w-4 h-4" />
+                <UserPlus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                 <span>تسجيل طالب جديد</span>
               </button>
             )}
@@ -224,45 +225,51 @@ export const LoginPage: React.FC<Props> = ({
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 flex items-center justify-center px-4 py-10">
-        <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
-          {/* Right Identity Panel */}
-          <section className="lg:col-span-6 rounded-2xl border border-slate-800/90 bg-[#0D142B] p-8 flex flex-col justify-between">
+      <main className="flex-1 flex items-center justify-center px-3.5 sm:px-6 py-4 sm:py-6 lg:py-8">
+        <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-6 lg:gap-7 items-stretch">
+          {/* Right Identity Panel (Compact Mobile-First Hero) */}
+          <section className="lg:col-span-6 rounded-2xl border border-slate-800/90 bg-[#0D142B] p-4 sm:p-6 lg:p-7 flex flex-col justify-between">
             <div>
-              <p className="text-xs font-semibold text-violet-400 mb-3">
+              <p className="text-[11px] sm:text-xs font-semibold text-violet-400 mb-1.5 sm:mb-2">
                 نظام إدارة تعليمية مجاني ومفتوح المصدر · الجنيه المصري (EGP)
               </p>
-              <h1 className="font-display text-3xl sm:text-4xl font-bold text-white leading-tight">
+              <h1 className="font-display text-2xl sm:text-[1.75rem] lg:text-[2rem] font-bold text-white leading-snug text-balance">
                 إدارة الطلاب، حضور الـ QR، والاشتراكات الشهرية بدقة عالية
               </h1>
-              <p className="mt-4 text-sm sm:text-base text-slate-300 leading-relaxed">
+              <p className="mt-2.5 sm:mt-3 text-[13px] sm:text-sm text-slate-300 leading-relaxed">
                 منصة عربية متكاملة للمراكز التعليمية والمعلمين: تسجيل ذاتي للطلاب مع اعتماد الإدارة، توليد رقم تعريفي دائم وبطاقة QR لكل طالب، مسح الحضور بالكاميرا، ومتابعة المدفوعات الجزئية والتقارير المالية.
               </p>
 
-              <div className="mt-8 space-y-4 border-t border-slate-800 pt-6">
-                <div className="flex items-start gap-3">
-                  <span className="font-mono-num text-xs font-semibold text-violet-400 mt-0.5">01</span>
+              <div className="mt-4 sm:mt-5 space-y-2.5 sm:space-y-3 border-t border-slate-800 pt-3.5 sm:pt-4">
+                <div className="flex items-start gap-2.5">
+                  <span className="font-mono-num text-[11px] font-semibold text-violet-400 mt-0.5 shrink-0">01</span>
                   <div>
-                    <h2 className="text-sm font-bold text-white">تسجيل ذاتي واعتماد إداري دون SMS مدفوع</h2>
-                    <p className="text-xs text-slate-400 mt-0.5">
+                    <h2 className="text-[13px] sm:text-sm font-bold text-white leading-snug">
+                      تسجيل ذاتي واعتماد إداري دون SMS مدفوع
+                    </h2>
+                    <p className="text-xs text-slate-400 mt-0.5 leading-snug">
                       يمنح النظام رقماً دائماً مثل ST-000001 ويُفعّل الحساب فور مراجعة الإدارة.
                     </p>
                   </div>
                 </div>
-                <div className="flex items-start gap-3">
-                  <span className="font-mono-num text-xs font-semibold text-violet-400 mt-0.5">02</span>
+                <div className="flex items-start gap-2.5">
+                  <span className="font-mono-num text-[11px] font-semibold text-violet-400 mt-0.5 shrink-0">02</span>
                   <div>
-                    <h2 className="text-sm font-bold text-white">حضور بالـ QR ومنع التكرار تلقائياً</h2>
-                    <p className="text-xs text-slate-400 mt-0.5">
+                    <h2 className="text-[13px] sm:text-sm font-bold text-white leading-snug">
+                      حضور بالـ QR ومنع التكرار تلقائياً
+                    </h2>
+                    <p className="text-xs text-slate-400 mt-0.5 leading-snug">
                       مسح فوري بكاميرا الهاتف مع إظهار حالة الاشتراك الشهري للمجموعة.
                     </p>
                   </div>
                 </div>
-                <div className="flex items-start gap-3">
-                  <span className="font-mono-num text-xs font-semibold text-violet-400 mt-0.5">03</span>
+                <div className="flex items-start gap-2.5">
+                  <span className="font-mono-num text-[11px] font-semibold text-violet-400 mt-0.5 shrink-0">03</span>
                   <div>
-                    <h2 className="text-sm font-bold text-white">اشتراكات شهرية وإيصالات PDF وتصدير Excel</h2>
-                    <p className="text-xs text-slate-400 mt-0.5">
+                    <h2 className="text-[13px] sm:text-sm font-bold text-white leading-snug">
+                      اشتراكات شهرية وإيصالات PDF وتصدير Excel
+                    </h2>
+                    <p className="text-xs text-slate-400 mt-0.5 leading-snug">
                       دعم السداد الكامل والجزئي والإعفاءات وعكس القيود دون حذف السجل المالي.
                     </p>
                   </div>
@@ -271,14 +278,14 @@ export const LoginPage: React.FC<Props> = ({
             </div>
 
             {registrationOpen && !needsInitialSetup && (
-              <div className="mt-8 pt-6 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3">
+              <div className="mt-4 sm:mt-6 pt-3.5 sm:pt-4 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs text-slate-400">
                   هل أنت طالب جديد وترغب في الانضمام لمجموعة؟
                 </div>
                 <button
                   type="button"
                   onClick={onGoRegister}
-                  className="inline-flex items-center gap-2 text-sm font-bold text-violet-400 hover:text-violet-300 transition-colors"
+                  className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-bold text-violet-400 hover:text-violet-300 transition-colors whitespace-nowrap"
                 >
                   <span>افتح نموذج التسجيل الذاتي</span>
                   <ArrowLeft className="w-4 h-4" />
@@ -288,7 +295,7 @@ export const LoginPage: React.FC<Props> = ({
           </section>
 
           {/* Left Auth / Setup / Recovery Form */}
-          <section className="lg:col-span-6 rounded-2xl border border-slate-800/90 bg-[#111831] p-8 flex flex-col justify-center">
+          <section className="lg:col-span-6 rounded-2xl border border-slate-800/90 bg-[#111831] p-5 sm:p-6 lg:p-7 flex flex-col justify-center">
             {needsInitialSetup ? (
               <form onSubmit={handleInitialSetup} className="space-y-4">
                 <div className="flex items-center gap-2.5 text-violet-400 mb-1">
@@ -602,22 +609,22 @@ export const LoginPage: React.FC<Props> = ({
                 )}
               </div>
             ) : (
-              <form onSubmit={handleLogin} className="space-y-5">
+              <form onSubmit={handleLogin} className="space-y-4">
                 <div>
-                  <h2 className="font-display text-2xl font-bold text-white">تسجيل الدخول</h2>
+                  <h2 className="font-display text-xl sm:text-2xl font-bold text-white">تسجيل الدخول</h2>
                   <p className="text-xs text-slate-400 mt-1">
                     للإدارة والمعلمين والمحاسبين ومسؤولي الحضور والطلاب المعتمدين.
                   </p>
                 </div>
 
                 {error && (
-                  <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-4 py-3 text-xs text-rose-200 leading-relaxed">
+                  <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-4 py-2.5 text-xs text-rose-200 leading-relaxed">
                     {error}
                   </div>
                 )}
 
                 {successMsg && (
-                  <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-4 py-3 text-xs text-emerald-200 leading-relaxed flex items-start gap-2">
+                  <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-4 py-2.5 text-xs text-emerald-200 leading-relaxed flex items-start gap-2">
                     <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
                     <span>{successMsg}</span>
                   </div>
@@ -636,7 +643,7 @@ export const LoginPage: React.FC<Props> = ({
                       placeholder="admin أو ST-000001 أو 010..."
                       value={identifier}
                       onChange={(e) => setIdentifier(e.target.value)}
-                      className="w-full rounded-lg border border-slate-700 bg-[#0B1124] pr-10 pl-3.5 py-3 text-sm font-mono-num text-white text-left focus:border-violet-500 focus:outline-none"
+                      className="w-full rounded-lg border border-slate-700 bg-[#0B1124] pr-10 pl-3.5 py-2.5 text-sm font-mono-num text-white text-left focus:border-violet-500 focus:outline-none"
                     />
                   </div>
                 </div>
@@ -659,7 +666,7 @@ export const LoginPage: React.FC<Props> = ({
                       required
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      className="w-full rounded-lg border border-slate-700 bg-[#0B1124] pr-10 pl-10 py-3 text-sm text-white focus:border-violet-500 focus:outline-none"
+                      className="w-full rounded-lg border border-slate-700 bg-[#0B1124] pr-10 pl-10 py-2.5 text-sm text-white focus:border-violet-500 focus:outline-none"
                     />
                     <button
                       type="button"
@@ -675,12 +682,12 @@ export const LoginPage: React.FC<Props> = ({
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="w-full rounded-lg bg-violet-600 py-3 text-sm font-bold text-white hover:bg-violet-500 disabled:opacity-60 transition-colors"
+                  className="w-full rounded-lg bg-violet-600 py-2.5 sm:py-3 text-sm font-bold text-white hover:bg-violet-500 disabled:opacity-60 transition-colors"
                 >
                   {submitting ? 'جاري التحقق...' : 'دخول إلى الحساب'}
                 </button>
 
-                <div className="pt-4 border-t border-slate-800 text-xs text-slate-400 leading-relaxed">
+                <div className="pt-3 border-t border-slate-800 text-xs text-slate-400 leading-relaxed">
                   حسابات الطلاب تُفعّل تلقائياً فور موافقة الإدارة على طلب التسجيل. يمكنك تسجيل الدخول بكود الطالب الدائم أو رقم هاتفك المسجل.
                 </div>
               </form>
@@ -688,6 +695,8 @@ export const LoginPage: React.FC<Props> = ({
           </section>
         </div>
       </main>
+
+      <AppFooter />
     </div>
   );
 };

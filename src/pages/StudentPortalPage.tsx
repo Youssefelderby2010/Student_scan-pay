@@ -1,5 +1,6 @@
 import {CalendarCheck, CreditCard, Download, LogOut, Printer, QrCode, Users} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
+import {AppFooter} from '../components/AppFooter';
 import {PWAInstallButton} from '../components/PWAInstallButton';
 import {QrCardPrintModal} from '../components/QrCardPrintModal';
 import {apiRequest} from '../lib/api';
@@ -84,23 +85,23 @@ export const StudentPortalPage: React.FC<Props> = ({centerName, currencyLabel, o
     : SUBSCRIPTION_STATUS_META.unbilled;
 
   return (
-    <div className="min-h-screen bg-[#070B19] text-[#F1F5F9]">
+    <div className="min-h-screen bg-[#070B19] text-[#F1F5F9] flex flex-col">
       {/* Header */}
-      <header className="no-print sticky top-0 z-30 border-b border-slate-800 bg-[#0B1124]/95 backdrop-blur-sm px-4 sm:px-8 py-3.5">
-        <div className="mx-auto max-w-6xl flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-9 h-9 rounded-lg bg-violet-600/20 border border-violet-500/40 flex items-center justify-center shrink-0">
-              <QrCode className="w-5 h-5 text-violet-400" />
+      <header className="no-print sticky top-0 z-30 border-b border-slate-800 bg-[#0B1124]/95 backdrop-blur-sm px-3.5 sm:px-8 py-3">
+        <div className="mx-auto max-w-6xl flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg bg-violet-600/20 border border-violet-500/40 flex items-center justify-center shrink-0">
+              <QrCode className="w-4 h-4 sm:w-5 sm:h-5 text-violet-400" />
             </div>
             <div className="min-w-0">
               <h1 className="font-display text-sm sm:text-base font-bold text-white truncate">
                 {centerName}
               </h1>
-              <p className="text-xs text-slate-400 truncate">حساب الطالب الشخصي</p>
+              <p className="text-[11px] sm:text-xs text-slate-400 truncate">حساب الطالب الشخصي</p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <PWAInstallButton compact />
             <button
               type="button"
@@ -114,7 +115,7 @@ export const StudentPortalPage: React.FC<Props> = ({centerName, currencyLabel, o
         </div>
       </header>
 
-      <main className="mx-auto max-w-6xl px-4 sm:px-8 py-8 space-y-8">
+      <main className="flex-1 w-full mx-auto max-w-6xl px-3.5 sm:px-8 py-5 sm:py-7 space-y-5 sm:space-y-7">
         {/* Identity & QR Top Grid */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
           {/* Student Profile & KPIs */}
@@ -369,6 +370,8 @@ export const StudentPortalPage: React.FC<Props> = ({centerName, currencyLabel, o
           )}
         </section>
       </main>
+
+      <AppFooter />
 
       {showCardModal && (
         <QrCardPrintModal

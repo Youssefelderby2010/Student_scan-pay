@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import React, {useEffect, useMemo, useState} from 'react';
+import {AppFooter} from './components/AppFooter';
 import {OfflineIndicator, PWAInstallButton} from './components/PWAInstallButton';
 import {apiRequest, setAuthToken} from './lib/api';
 import {AttendanceModule} from './modules/AttendanceModule';
@@ -574,6 +575,7 @@ export default function App() {
             />
           )}
         </main>
+        <AppFooter />
       </div>
 
       <OfflineIndicator />

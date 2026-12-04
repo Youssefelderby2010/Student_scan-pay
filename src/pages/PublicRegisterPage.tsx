@@ -1,5 +1,6 @@
 import {ArrowRight, Camera, CheckCircle2, ClipboardCheck, QrCode, ShieldAlert} from 'lucide-react';
 import React, {useEffect, useMemo, useState} from 'react';
+import {AppFooter} from '../components/AppFooter';
 import {ApiError, apiRequest} from '../lib/api';
 import {GRADE_OPTIONS_BY_STAGE, STAGE_OPTIONS, formatEGP} from '../types';
 
@@ -195,23 +196,23 @@ export const PublicRegisterPage: React.FC<Props> = ({onBackToLogin}) => {
   };
 
   return (
-    <div className="min-h-screen bg-[#070B19] text-[#F1F5F9]">
+    <div className="min-h-screen bg-[#070B19] text-[#F1F5F9] flex flex-col">
       {/* Header */}
-      <header className="border-b border-slate-800/80 bg-[#0B1124] px-4 sm:px-8 py-4">
-        <div className="mx-auto max-w-4xl flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-lg bg-violet-600/20 border border-violet-500/40 flex items-center justify-center">
-              <QrCode className="w-5 h-5 text-violet-400" />
+      <header className="border-b border-slate-800/80 bg-[#0B1124] px-3.5 sm:px-6 lg:px-8 py-3 sm:py-3.5">
+        <div className="mx-auto max-w-4xl flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg bg-violet-600/20 border border-violet-500/40 flex items-center justify-center shrink-0">
+              <QrCode className="w-4 h-4 sm:w-5 sm:h-5 text-violet-400" />
             </div>
-            <div>
-              <h1 className="font-display text-base sm:text-lg font-bold text-white">{centerName}</h1>
-              <p className="text-xs text-slate-400">بوابة التسجيل الذاتي للطلاب</p>
+            <div className="min-w-0">
+              <h1 className="font-display text-sm sm:text-base font-bold text-white truncate">{centerName}</h1>
+              <p className="text-[11px] sm:text-xs text-slate-400 truncate">بوابة التسجيل الذاتي للطلاب</p>
             </div>
           </div>
           <button
             type="button"
             onClick={onBackToLogin}
-            className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-[#111831] px-3.5 py-2 text-xs font-semibold text-slate-200 hover:border-violet-500/50 hover:text-white transition-colors"
+            className="inline-flex items-center gap-1.5 sm:gap-2 rounded-lg border border-slate-700 bg-[#111831] px-3 sm:px-3.5 py-2 text-xs font-semibold text-slate-200 hover:border-violet-500/50 hover:text-white transition-colors whitespace-nowrap shrink-0"
           >
             <ArrowRight className="w-4 h-4" />
             <span>تسجيل الدخول</span>
@@ -219,7 +220,7 @@ export const PublicRegisterPage: React.FC<Props> = ({onBackToLogin}) => {
         </div>
       </header>
 
-      <main className="mx-auto max-w-3xl px-4 py-8">
+      <main className="flex-1 w-full mx-auto max-w-3xl px-3.5 sm:px-6 py-5 sm:py-7">
         {loadingOpts ? (
           <div className="rounded-xl border border-slate-800 bg-[#111831] p-10 text-center text-sm text-slate-400">
             جاري تحميل استمارة التسجيل...
@@ -593,6 +594,8 @@ export const PublicRegisterPage: React.FC<Props> = ({onBackToLogin}) => {
           </form>
         )}
       </main>
+
+      <AppFooter />
     </div>
   );
 };
