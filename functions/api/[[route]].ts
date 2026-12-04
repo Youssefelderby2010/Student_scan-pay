@@ -293,184 +293,138 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown>> 
 // ============================================================================
 // D1 Database & Multi-Tenant SaaS Helpers
 // ============================================================================
-async function getSetting(db: D1Database, key: string, defaultValue = '', tenantId = 1): Promise<string> {
-  const row = await db
-    .prepare('SELECT value FROM tenant_settings WHERE tenant_id = ? AND key = ?')
-    .bind(tenantId, key)
-    .first<{value: string}>();
-  if (row) return row.value;
-  if (tenantId === 1) {
-    const fallback = await db.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first<{value: string}>();
-    if (fallback) return fallback.value;
-  }
-  return defaultValue;
+async function isPlatformAdmin(db: D1Database, userId: number): Promise<boolean> {
+  if (!(await tableExists(db, 'platform_admins'))) return false;
+  const row = await db.prepare('SELECT 1 AS ok FROM platform_admins WHERE user_id = ? AND is_active = 1').bind(userId).first<{ok: number}>();
+  return Boolean(row);
 }
 
-async function setSetting(db: D1Database, key: string, value: string, tenantId = 1): Promise<void> {
-  await db
-    .prepare(
+async function tableExists(db: D1Database, table: string): Promise<boolean> {
+  const row = await db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?").bind(table).first<{ok: number}>();
+  return Boolean(row);
+}
+
+async function columnExists(db: D1Database, table: string, column: string): Promise<boolean> {
+  const rows = await db.prepare(`PRAGMA table_info("${table.replace(/"/g, '""')}")`).all<{name: string}>();
+  return rows.results.some((row) => row.name === column);
+}
+
+async function getSetting(db: D1Database, key: string, defaultValue = '', tenantId: string | number = 'main_tenant'): Promise<string> {
+  if (await tableExists(db, 'tenant_settings')) {
+    const row = await db.prepare('SELECT value FROM tenant_settings WHERE tenant_id = ? AND key = ?').bind(tenantId, key).first<{value: string}>();
+    if (row) return row.value;
+  }
+  const legacy = await db.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first<{value: string}>();
+  return legacy ? legacy.value : defaultValue;
+}
+
+async function setSetting(db: D1Database, key: string, value: string, tenantId: string | number = 'main_tenant'): Promise<void> {
+  if (await tableExists(db, 'tenant_settings')) {
+    await db.prepare(
       `INSERT INTO tenant_settings (tenant_id, key, value, updated_at)
        VALUES (?, ?, ?, datetime('now'))
        ON CONFLICT(tenant_id, key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-    )
-    .bind(tenantId, key, value)
-    .run();
-  if (tenantId === 1) {
-    await db
-      .prepare(
-        `INSERT INTO settings (key, value, updated_at, tenant_id)
-         VALUES (?, ?, datetime('now'), 1)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-      )
-      .bind(key, value)
-      .run();
+    ).bind(tenantId, key, value).run();
+    return;
   }
+  await db.prepare(
+    `INSERT INTO settings (key, value, updated_at, tenant_id)
+     VALUES (?, ?, datetime('now'), ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now'), tenant_id = excluded.tenant_id`
+  ).bind(key, value, tenantId).run();
 }
 
 async function getPlatformSetting(db: D1Database, key: string, defaultValue = ''): Promise<string> {
-  const row = await db
-    .prepare('SELECT value FROM platform_settings WHERE key = ?')
-    .bind(key)
-    .first<{value: string}>();
+  if (!(await tableExists(db, 'platform_settings'))) return defaultValue;
+  const row = await db.prepare('SELECT value FROM platform_settings WHERE key = ?').bind(key).first<{value: string}>();
   return row ? row.value : defaultValue;
 }
 
 async function setPlatformSetting(db: D1Database, key: string, value: string): Promise<void> {
-  await db
-    .prepare(
-      `INSERT INTO platform_settings (key, value, updated_at)
-       VALUES (?, ?, datetime('now'))
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
-    )
-    .bind(key, value)
-    .run();
+  if (!(await tableExists(db, 'platform_settings'))) throw new Error('إعدادات المنصة غير متاحة في مخطط قاعدة البيانات الحالي.');
+  await db.prepare(
+    `INSERT INTO platform_settings (key, value, updated_at)
+     VALUES (?, ?, datetime('now'))
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+  ).bind(key, value).run();
 }
 
 async function seedTenantDefaultSettings(
   db: D1Database,
-  tenantId: number,
+  tenantId: string | number,
   tenantName: string,
   phone = '',
   address = ''
 ): Promise<void> {
+  if (!(await tableExists(db, 'tenant_settings'))) return;
   const currency = await getPlatformSetting(db, 'currency', 'EGP');
   const defaults: Array<[string, string]> = [
-    ['center_name', tenantName],
-    ['center_phone', phone],
-    ['center_address', address],
-    ['currency', currency],
-    ['currency_label', 'ج.م'],
-    ['default_monthly_fee', '300'],
-    ['receipt_footer', 'شكراً لتعاونكم — Scan & Pay'],
-    ['registration_open', '1'],
+    ['center_name', tenantName], ['center_phone', phone], ['center_address', address],
+    ['currency', currency], ['currency_label', 'ج.م'], ['default_monthly_fee', '300'],
+    ['receipt_footer', 'شكراً لتعاونكم — Scan & Pay'], ['registration_open', '1'],
   ];
-  await db.batch(
-    defaults.map(([k, v]) =>
-      db
-        .prepare(
-          `INSERT OR IGNORE INTO tenant_settings (tenant_id, key, value, updated_at)
-           VALUES (?, ?, ?, datetime('now'))`
-        )
-        .bind(tenantId, k, v)
-    )
-  );
+  await db.batch(defaults.map(([k, v]) =>
+    db.prepare(`INSERT OR IGNORE INTO tenant_settings (tenant_id, key, value, updated_at)
+      VALUES (?, ?, ?, datetime('now'))`).bind(tenantId, k, v)
+  ));
 }
 
-async function evaluateTenantSubscription(
-  db: D1Database,
-  tenantId: number
-): Promise<TenantSubscriptionSummary> {
-  const [tenantRow, subRow, warningDaysStr, defaultPriceStr, currencyStr, instructions] = await Promise.all([
-    db
-      .prepare('SELECT id, name, slug, status FROM tenants WHERE id = ?')
-      .bind(tenantId)
-      .first<{id: number; name: string; slug: string; status: 'active' | 'suspended'}>(),
-    db
-      .prepare(
-        `SELECT id, tenant_id, plan_name, status, monthly_price, currency, trial_ends_at,
-                current_period_start, current_period_end
-         FROM subscriptions
-         WHERE tenant_id = ?
-         ORDER BY id DESC
-         LIMIT 1`
-      )
-      .bind(tenantId)
-      .first<{
-        id: number;
-        tenant_id: number;
-        plan_name: string;
-        status: 'trial' | 'active' | 'expired' | 'suspended';
-        monthly_price: number;
-        currency: string;
-        trial_ends_at: string | null;
-        current_period_start: string;
-        current_period_end: string;
-      }>(),
+async function evaluateTenantSubscription(db: D1Database, tenantId: string | number): Promise<TenantSubscriptionSummary> {
+  const tenantRow = await db.prepare('SELECT id, name, status FROM tenants WHERE id = ?')
+    .bind(tenantId).first<{id: string | number; name: string; status: string}>();
+  // Legacy installations have no SaaS subscription tables. Keep their existing
+  // workspace active instead of blocking all users behind a missing subscription.
+  if (!(await tableExists(db, 'subscriptions'))) {
+    return {
+      id: null, tenant_id: tenantId as number, plan_name: 'legacy', status: 'active',
+      effective_status: 'active', monthly_price: 0, currency: 'EGP', trial_ends_at: null,
+      current_period_start: null, current_period_end: null, days_remaining: 0,
+      is_expiring_soon: false, is_blocked: false,
+      tenant_status: tenantRow?.status === 'suspended' ? 'suspended' : 'active',
+      renewal_instructions: '',
+    };
+  }
+  const subRow = await db.prepare(
+    `SELECT id, tenant_id, plan_name, status, monthly_price, currency, trial_ends_at,
+            current_period_start, current_period_end
+     FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1`
+  ).bind(tenantId).first<{
+    id: number; tenant_id: number; plan_name: string;
+    status: 'trial' | 'active' | 'expired' | 'suspended'; monthly_price: number;
+    currency: string; trial_ends_at: string | null; current_period_start: string;
+    current_period_end: string;
+  }>();
+  const [warningDaysStr, defaultPriceStr, currencyStr, instructions] = await Promise.all([
     getPlatformSetting(db, 'expiry_warning_days', '3'),
     getPlatformSetting(db, 'default_monthly_price', '300'),
     getPlatformSetting(db, 'currency', 'EGP'),
-    getPlatformSetting(
-      db,
-      'renewal_instructions',
-      'قم بتحويل قيمة الاشتراك عبر فودافون كاش أو إنستاباي ثم أرسل طلب التجديد مع رقم العملية ليتم التفعيل فوراً.'
-    ),
+    getPlatformSetting(db, 'renewal_instructions', ''),
   ]);
-
   const warningDays = Math.max(1, Math.floor(Number(warningDaysStr) || 3));
   const defaultPrice = parsePositiveNumber(defaultPriceStr, 300);
   const tenantStatus: 'active' | 'suspended' = tenantRow?.status === 'suspended' ? 'suspended' : 'active';
-
-  if (!subRow) {
-    return {
-      id: null,
-      tenant_id: tenantId,
-      plan_name: 'monthly',
-      status: 'expired',
-      effective_status: tenantStatus === 'suspended' ? 'suspended' : 'expired',
-      monthly_price: defaultPrice,
-      currency: currencyStr || 'EGP',
-      trial_ends_at: null,
-      current_period_start: null,
-      current_period_end: null,
-      days_remaining: 0,
-      is_expiring_soon: false,
-      is_blocked: true,
-      tenant_status: tenantStatus,
-      renewal_instructions: instructions,
-    };
-  }
-
-  const endRef = subRow.status === 'trial' && subRow.trial_ends_at ? subRow.trial_ends_at : subRow.current_period_end;
-  const endMs = parseSqliteDateMs(endRef);
-  const msRemaining = endMs - Date.now();
-  const daysRemaining = msRemaining > 0 ? Math.ceil(msRemaining / 86400000) : 0;
-
-  let effectiveStatus: 'trial' | 'active' | 'expired' | 'suspended' = subRow.status;
-  if (tenantStatus === 'suspended' || subRow.status === 'suspended') {
-    effectiveStatus = 'suspended';
-  } else if (subRow.status === 'expired' || msRemaining <= 0) {
-    effectiveStatus = 'expired';
-  }
-
-  const isBlocked = effectiveStatus === 'expired' || effectiveStatus === 'suspended';
-  const isExpiringSoon = !isBlocked && daysRemaining <= warningDays;
-
-  return {
-    id: subRow.id,
-    tenant_id: tenantId,
-    plan_name: subRow.plan_name,
-    status: subRow.status,
-    effective_status: effectiveStatus,
-    monthly_price: subRow.monthly_price,
-    currency: subRow.currency || currencyStr || 'EGP',
-    trial_ends_at: subRow.trial_ends_at,
-    current_period_start: subRow.current_period_start,
-    current_period_end: subRow.current_period_end,
-    days_remaining: daysRemaining,
-    is_expiring_soon: isExpiringSoon,
-    is_blocked: isBlocked,
-    tenant_status: tenantStatus,
+  if (!subRow) return {
+    id: null, tenant_id: tenantId as number, plan_name: 'monthly', status: 'expired',
+    effective_status: tenantStatus === 'suspended' ? 'suspended' : 'expired',
+    monthly_price: defaultPrice, currency: currencyStr || 'EGP', trial_ends_at: null,
+    current_period_start: null, current_period_end: null, days_remaining: 0,
+    is_expiring_soon: false, is_blocked: true, tenant_status,
     renewal_instructions: instructions,
+  };
+  const endRef = subRow.status === 'trial' && subRow.trial_ends_at ? subRow.trial_ends_at : subRow.current_period_end;
+  const msRemaining = parseSqliteDateMs(endRef) - Date.now();
+  const daysRemaining = msRemaining > 0 ? Math.ceil(msRemaining / 86400000) : 0;
+  let effectiveStatus: 'trial' | 'active' | 'expired' | 'suspended' = subRow.status;
+  if (tenantStatus === 'suspended' || subRow.status === 'suspended') effectiveStatus = 'suspended';
+  else if (subRow.status === 'expired' || msRemaining <= 0) effectiveStatus = 'expired';
+  const isBlocked = effectiveStatus === 'expired' || effectiveStatus === 'suspended';
+  return {
+    id: subRow.id, tenant_id: tenantId as number, plan_name: subRow.plan_name,
+    status: subRow.status, effective_status: effectiveStatus, monthly_price: subRow.monthly_price,
+    currency: subRow.currency || currencyStr || 'EGP', trial_ends_at: subRow.trial_ends_at,
+    current_period_start: subRow.current_period_start, current_period_end: subRow.current_period_end,
+    days_remaining: daysRemaining, is_expiring_soon: !isBlocked && daysRemaining <= warningDays,
+    is_blocked: isBlocked, tenant_status: tenantStatus, renewal_instructions: instructions,
   };
 }
 
@@ -534,51 +488,48 @@ async function createSession(db: D1Database, userId: number, tenantId: number): 
 }
 
 async function loadAuthUserById(db: D1Database, userId: number): Promise<AuthUser | null> {
-  const row = await db
-    .prepare(
-      `SELECT u.id, u.username, u.full_name, u.phone, u.role, u.teacher_id, u.student_id, u.status,
-              u.tenant_id, t.name as tenant_name, t.slug as tenant_slug, t.status as tenant_status,
-              CASE WHEN pa.id IS NOT NULL AND pa.is_active = 1 THEN 1 ELSE 0 END as is_super_admin
-       FROM users u
-       JOIN tenants t ON t.id = u.tenant_id
-       LEFT JOIN platform_admins pa ON pa.user_id = u.id AND pa.is_active = 1
-       WHERE u.id = ?`
-    )
-    .bind(userId)
-    .first<Omit<AuthUser, 'is_super_admin' | 'subscription'> & {is_super_admin: number}>();
+  const hasPlatformAdmins = await tableExists(db, 'platform_admins');
+  const hasTenantSlug = await columnExists(db, 'tenants', 'slug');
+  const superAdminSelect = hasPlatformAdmins
+    ? "CASE WHEN pa.id IS NOT NULL AND pa.is_active = 1 THEN 1 ELSE 0 END as is_super_admin"
+    : "0 as is_super_admin";
+  const superAdminJoin = hasPlatformAdmins ? "LEFT JOIN platform_admins pa ON pa.user_id = u.id AND pa.is_active = 1" : "";
+  const slugSelect = hasTenantSlug ? "t.slug as tenant_slug" : "'main_tenant' as tenant_slug";
+  const row = await db.prepare(
+    `SELECT u.id, u.username, u.full_name, u.phone, u.role, u.teacher_id, u.student_id, u.status,
+            u.tenant_id, t.name as tenant_name, ${slugSelect}, t.status as tenant_status,
+            ${superAdminSelect}
+     FROM users u JOIN tenants t ON t.id = u.tenant_id
+     ${superAdminJoin}
+     WHERE u.id = ?`
+  ).bind(userId).first<Omit<AuthUser, 'is_super_admin' | 'subscription'> & {is_super_admin: number}>();
   if (!row) return null;
   const subscription = await evaluateTenantSubscription(db, row.tenant_id);
-  return {
-    ...row,
-    is_super_admin: Boolean(row.is_super_admin),
-    subscription,
-  };
+  return {...row, is_super_admin: Boolean(row.is_super_admin), subscription};
 }
 
-async function authenticate(
-  request: Request,
-  db: D1Database
-): Promise<{user: AuthUser; tokenHash: string} | null> {
+async function authenticate(request: Request, db: D1Database): Promise<{user: AuthUser; tokenHash: string} | null> {
   const authHeader = request.headers.get('Authorization') || '';
   if (!authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
   if (!token) return null;
   const tokenHash = await sha256Hex(token);
-  const row = await db
-    .prepare(
-      `SELECT u.id, u.username, u.full_name, u.phone, u.role, u.teacher_id, u.student_id, u.status,
-              u.tenant_id, t.name as tenant_name, t.slug as tenant_slug, t.status as tenant_status,
-              CASE WHEN pa.id IS NOT NULL AND pa.is_active = 1 THEN 1 ELSE 0 END as is_super_admin,
-              s.expires_at
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       JOIN tenants t ON t.id = u.tenant_id
-       LEFT JOIN platform_admins pa ON pa.user_id = u.id AND pa.is_active = 1
-       WHERE s.token_hash = ? AND s.tenant_id = u.tenant_id`
-    )
-    .bind(tokenHash)
-    .first<Omit<AuthUser, 'is_super_admin' | 'subscription'> & {is_super_admin: number; expires_at: string}>();
-
+  const hasPlatformAdmins = await tableExists(db, 'platform_admins');
+  const hasTenantSlug = await columnExists(db, 'tenants', 'slug');
+  const superAdminSelect = hasPlatformAdmins
+    ? "CASE WHEN pa.id IS NOT NULL AND pa.is_active = 1 THEN 1 ELSE 0 END as is_super_admin"
+    : "0 as is_super_admin";
+  const superAdminJoin = hasPlatformAdmins ? "LEFT JOIN platform_admins pa ON pa.user_id = u.id AND pa.is_active = 1" : "";
+  const slugSelect = hasTenantSlug ? "t.slug as tenant_slug" : "'main_tenant' as tenant_slug";
+  const row = await db.prepare(
+    `SELECT u.id, u.username, u.full_name, u.phone, u.role, u.teacher_id, u.student_id, u.status,
+            u.tenant_id, t.name as tenant_name, ${slugSelect}, t.status as tenant_status,
+            ${superAdminSelect}, s.expires_at
+     FROM sessions s JOIN users u ON u.id = s.user_id
+     JOIN tenants t ON t.id = u.tenant_id
+     ${superAdminJoin}
+     WHERE s.token_hash = ? AND (s.tenant_id = u.tenant_id OR s.tenant_id IS NULL)`
+  ).bind(tokenHash).first<Omit<AuthUser, 'is_super_admin' | 'subscription'> & {is_super_admin: number; expires_at: string}>();
   if (!row) return null;
   if (new Date(row.expires_at).getTime() < Date.now()) {
     await db.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
@@ -587,14 +538,7 @@ async function authenticate(
   if (row.status !== 'active') return null;
   const {expires_at: _exp, is_super_admin, ...rest} = row;
   const subscription = await evaluateTenantSubscription(db, rest.tenant_id);
-  return {
-    user: {
-      ...rest,
-      is_super_admin: Boolean(is_super_admin),
-      subscription,
-    },
-    tokenHash,
-  };
+  return {user: {...rest, is_super_admin: Boolean(is_super_admin), subscription}, tokenHash};
 }
 
 function hasRole(user: AuthUser, roles: Role[]): boolean {
@@ -687,10 +631,13 @@ async function resolvePublicTenant(
   slugRaw: unknown
 ): Promise<{id: number; name: string; slug: string; status: 'active' | 'suspended'} | null> {
   const slug = cleanSlug(slugRaw) || 'default';
-  return db
-    .prepare('SELECT id, name, slug, status FROM tenants WHERE slug = ? LIMIT 1')
-    .bind(slug)
-    .first<{id: number; name: string; slug: string; status: 'active' | 'suspended'}>();
+  if (await columnExists(db, 'tenants', 'slug')) {
+    return db.prepare('SELECT id, name, slug, status FROM tenants WHERE slug = ? LIMIT 1')
+      .bind(slug).first<{id: number; name: string; slug: string; status: 'active' | 'suspended'}>();
+  }
+  const row = await db.prepare('SELECT id, name, status FROM tenants ORDER BY created_at ASC LIMIT 1')
+    .first<{id: number; name: string; status: 'active' | 'suspended'}>();
+  return row ? {...row, slug: 'main_tenant'} : null;
 }
 
 // ============================================================================
@@ -715,9 +662,9 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     if (path === '/auth/status' && method === 'GET') {
       const tenantSlug = url.searchParams.get('tenant') || 'default';
       const targetTenant = (await resolvePublicTenant(db, tenantSlug)) || {
-        id: 1,
+        id: 'main_tenant' as unknown as number,
         name: 'Scan & Pay',
-        slug: 'default',
+        slug: 'main_tenant',
         status: 'active' as const,
       };
       const adminRow = await db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'admin'`).first<{c: number}>();
@@ -4337,11 +4284,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (!targetUser) return json({error: 'المستخدم غير موجود.'}, 404);
 
       if (!user.is_super_admin) {
-        const isTargetSuper = await db
-          .prepare('SELECT 1 FROM platform_admins WHERE user_id = ? AND is_active = 1')
-          .bind(userId)
-          .first();
-        if (isTargetSuper) return json({error: 'لا يمكنك تعديل حساب صاحب المنصة.'}, 403);
+        if (await isPlatformAdmin(db, userId)) return json({error: 'لا يمكنك تعديل حساب صاحب المنصة.'}, 403);
       }
 
       const body = await readJsonBody(request);
@@ -4415,11 +4358,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (!targetUser) return json({error: 'المستخدم غير موجود.'}, 404);
 
       if (!user.is_super_admin) {
-        const isTargetSuper = await db
-          .prepare('SELECT 1 FROM platform_admins WHERE user_id = ? AND is_active = 1')
-          .bind(userId)
-          .first();
-        if (isTargetSuper) return json({error: 'لا يمكنك إعادة تعيين كلمة مرور صاحب المنصة.'}, 403);
+        if (await isPlatformAdmin(db, userId)) return json({error: 'لا يمكنك إعادة تعيين كلمة مرور صاحب المنصة.'}, 403);
       }
 
       const passHash = await hashPasswordWeb(newPassword);
@@ -4465,10 +4404,9 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
     if (path === '/settings' && method === 'GET') {
       if (!hasRole(user, ['admin', 'accountant'])) return json({error: 'غير مصرح.'}, 403);
-      const rows = await db
-        .prepare('SELECT key, value FROM tenant_settings WHERE tenant_id = ?')
-        .bind(tenantId)
-        .all<{key: string; value: string}>();
+      const rows = await (await tableExists(db, 'tenant_settings')
+        ? db.prepare('SELECT key, value FROM tenant_settings WHERE tenant_id = ?').bind(tenantId).all<{key: string; value: string}>()
+        : db.prepare('SELECT key, value FROM settings WHERE tenant_id = ? OR tenant_id IS NULL').bind(tenantId).all<{key: string; value: string}>());
       const settings: Record<string, string> = {};
       for (const r of rows.results) settings[r.key] = r.value;
       return json({settings, tenantSlug: user.tenant_slug});
@@ -4497,10 +4435,11 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         }
       }
       if (body.center_name !== undefined && cleanText(String(body.center_name), 140).length >= 2) {
-        await db
-          .prepare(`UPDATE tenants SET name = ?, updated_at = datetime('now') WHERE id = ?`)
-          .bind(cleanText(String(body.center_name), 140), tenantId)
-          .run();
+        const hasTenantUpdatedAt = await columnExists(db, 'tenants', 'updated_at');
+        await db.prepare(hasTenantUpdatedAt
+          ? `UPDATE tenants SET name = ?, updated_at = datetime('now') WHERE id = ?`
+          : 'UPDATE tenants SET name = ? WHERE id = ?'
+        ).bind(cleanText(String(body.center_name), 140), tenantId).run();
       }
       await writeAuditLog(db, {
         tenantId,
@@ -4515,9 +4454,12 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
     if (path === '/settings/backup' && method === 'GET') {
       if (!hasRole(user, ['admin'])) return json({error: 'غير مصرح.'}, 403);
+      const settingsQuery = await tableExists(db, 'tenant_settings')
+        ? db.prepare('SELECT * FROM tenant_settings WHERE tenant_id = ?').bind(tenantId).all()
+        : db.prepare('SELECT * FROM settings WHERE tenant_id = ? OR tenant_id IS NULL').bind(tenantId).all();
       const [settings, teachers, groups, students, student_groups, student_registration_requests, attendance, monthly_fees, payments, payment_reversals] =
         await Promise.all([
-          db.prepare('SELECT * FROM tenant_settings WHERE tenant_id = ?').bind(tenantId).all(),
+          Promise.resolve(settingsQuery),
           db.prepare('SELECT * FROM teachers WHERE tenant_id = ?').bind(tenantId).all(),
           db.prepare('SELECT * FROM groups WHERE tenant_id = ?').bind(tenantId).all(),
           db.prepare('SELECT * FROM students WHERE tenant_id = ?').bind(tenantId).all(),
