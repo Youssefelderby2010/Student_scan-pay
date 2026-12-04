@@ -1,0 +1,26 @@
+name: Tenant migration fixture
+
+on:
+  push:
+    branches:
+      - fix/saas-tenant-isolation
+    paths:
+      - "scripts/test_tenant_student_phone_rebuild.py"
+      - ".github/workflows/tenant-migration-test.yml"
+  pull_request:
+    paths:
+      - "scripts/test_tenant_student_phone_rebuild.py"
+      - ".github/workflows/tenant-migration-test.yml"
+
+jobs:
+  sqlite-rebuild-fixture:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run local SQLite fixture
+        run: python scripts/test_tenant_student_phone_rebuild.py
