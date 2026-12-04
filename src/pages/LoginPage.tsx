@@ -151,6 +151,7 @@ export const LoginPage: React.FC<Props> = ({
           account_type: recoveryTab === 'staff' ? 'staff' : 'student',
           identifier: resetIdentifier.trim(),
           note: resetNote.trim(),
+          tenant_slug: tenantSlug,
         },
         skipAuth: true,
       });
@@ -184,6 +185,7 @@ export const LoginPage: React.FC<Props> = ({
           username: recoveryAdminUsername.trim(),
           recovery_key: recoveryKey.trim(),
           new_password: recoveryNewPass,
+          tenant_slug: tenantSlug,
         },
         skipAuth: true,
       });
