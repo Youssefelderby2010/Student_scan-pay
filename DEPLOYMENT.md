@@ -52,21 +52,18 @@ npx wrangler d1 execute student_scan_pay_db --remote --file=./migrations/0001_in
 npx wrangler d1 execute student_scan_pay_db --remote --file=./migrations/0002_saas_multi_tenant.sql
 ```
 
-#### ب) لترقية قاعدة بيانات Cloudflare D1 قائمة بالفعل إلى نظام SaaS متعدد المؤسسات (بدون فقدان أي بيانات):
-> **تنبيه هام**: لم يتم تنفيذ هذا الترحيل تلقائياً على قاعدة البيانات الإنتاجية. يجب أخذ نسخة احتياطية أولاً ثم تشغيل الترحيل يدوياً بالخطوات التالية:
+#### ب) عند ترقية قاعدة D1 موجودة بالفعل أو ظهور خطأ عمود مفقود
 
-```bash
-# 1. أخذ نسخة احتياطية كاملة من قاعدة البيانات الإنتاجية قبل أي تعديل
-npx wrangler d1 export student_scan_pay_db --remote --output=./backup_before_0002_$(date +%F).sql
+**لا تشغّل `0002_saas_multi_tenant.sql` مرة ثانية بشكل مباشر على قاعدة قائمة أو تم ترحيلها جزئياً.** يحتوي الملف على أوامر `ALTER TABLE ... ADD COLUMN` غير مشروطة، وقد يتوقف عند أول عمود موجود مسبقاً. كما أن اختلاف نوع/صيغة معرّف المؤسسة يتطلب فحصاً قبل اختيار الترحيل الصحيح.
 
-# 2. تنفيذ ترحيل SaaS Multi-Tenant الآمن (إضافي بالكامل - لا يحذف أي جداول أو صفوف)
-npx wrangler d1 execute student_scan_pay_db --remote --file=./migrations/0002_saas_multi_tenant.sql
+للحفاظ على قاعدة الإنتاج الحالية:
+1. اترك قاعدة D1 الحالية وربط Pages كما هما. لا تنشئ قاعدة بديلة ولا تحذف/تعِد تسمية أي جدول.
+2. خذ نسخة احتياطية قبل أي تغيير.
+3. شغّل استعلامات القراءة فقط الموجودة في [docs/legacy-d1-schema-audit.sql](docs/legacy-d1-schema-audit.sql) من D1 Console، واحفظ نتائج `sqlite_schema` و`PRAGMA table_info`.
+4. اتبع [دليل استعادة قاعدة D1 القائمة](docs/LEGACY_D1_RECOVERY.md) لتحديد الأعمدة والجداول الناقصة بدقة.
+5. أنشئ ترحيلاً إضافياً مخصصاً للمخطط الفعلي واختبره على نسخة مطابقة قبل تطبيقه على الإنتاج.
 
-# 3. التحقق من ربط جميع البيانات القائمة بالمؤسسة الافتراضية (#1) وترقية الأدمن الرئيسي إلى Super Admin
-npx wrangler d1 execute student_scan_pay_db --remote --command="SELECT id, name, slug, status FROM tenants;"
-npx wrangler d1 execute student_scan_pay_db --remote --command="SELECT pa.id, u.username, u.role, pa.is_active FROM platform_admins pa JOIN users u ON u.id = pa.user_id;"
-npx wrangler d1 execute student_scan_pay_db --remote --command="SELECT tenant_id, COUNT(*) as students_count FROM students GROUP BY tenant_id;"
-```
+هذه الخطوات لا تغيّر قاعدة البيانات ولا تنشر التطبيق. لا تُنفّذ أي `ALTER TABLE` قبل مراجعة نتائج الفحص وتأكيد خطة الترحيل.
 
 ### الخطوة 3: ربط GitHub بـ Cloudflare Pages
 1. افتح لوحة تحكم **Cloudflare Dashboard → Workers & Pages → Create application → Pages → Connect to Git**.
