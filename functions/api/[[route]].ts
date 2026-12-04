@@ -293,6 +293,12 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown>> 
 // ============================================================================
 // D1 Database & Multi-Tenant SaaS Helpers
 // ============================================================================
+async function isPlatformAdmin(db: D1Database, userId: number): Promise<boolean> {
+  if (!(await tableExists(db, 'platform_admins'))) return false;
+  const row = await db.prepare('SELECT 1 AS ok FROM platform_admins WHERE user_id = ? AND is_active = 1').bind(userId).first<{ok: number}>();
+  return Boolean(row);
+}
+
 async function tableExists(db: D1Database, table: string): Promise<boolean> {
   const row = await db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?").bind(table).first<{ok: number}>();
   return Boolean(row);
@@ -4278,11 +4284,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (!targetUser) return json({error: 'المستخدم غير موجود.'}, 404);
 
       if (!user.is_super_admin) {
-        const isTargetSuper = await db
-          .prepare('SELECT 1 FROM platform_admins WHERE user_id = ? AND is_active = 1')
-          .bind(userId)
-          .first();
-        if (isTargetSuper) return json({error: 'لا يمكنك تعديل حساب صاحب المنصة.'}, 403);
+        if (await isPlatformAdmin(db, userId)) return json({error: 'لا يمكنك تعديل حساب صاحب المنصة.'}, 403);
       }
 
       const body = await readJsonBody(request);
@@ -4356,11 +4358,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (!targetUser) return json({error: 'المستخدم غير موجود.'}, 404);
 
       if (!user.is_super_admin) {
-        const isTargetSuper = await db
-          .prepare('SELECT 1 FROM platform_admins WHERE user_id = ? AND is_active = 1')
-          .bind(userId)
-          .first();
-        if (isTargetSuper) return json({error: 'لا يمكنك إعادة تعيين كلمة مرور صاحب المنصة.'}, 403);
+        if (await isPlatformAdmin(db, userId)) return json({error: 'لا يمكنك إعادة تعيين كلمة مرور صاحب المنصة.'}, 403);
       }
 
       const passHash = await hashPasswordWeb(newPassword);
@@ -4406,10 +4404,9 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
     if (path === '/settings' && method === 'GET') {
       if (!hasRole(user, ['admin', 'accountant'])) return json({error: 'غير مصرح.'}, 403);
-      const rows = await db
-        .prepare('SELECT key, value FROM tenant_settings WHERE tenant_id = ?')
-        .bind(tenantId)
-        .all<{key: string; value: string}>();
+      const rows = await (await tableExists(db, 'tenant_settings')
+        ? db.prepare('SELECT key, value FROM tenant_settings WHERE tenant_id = ?').bind(tenantId).all<{key: string; value: string}>()
+        : db.prepare('SELECT key, value FROM settings WHERE tenant_id = ? OR tenant_id IS NULL').bind(tenantId).all<{key: string; value: string}>());
       const settings: Record<string, string> = {};
       for (const r of rows.results) settings[r.key] = r.value;
       return json({settings, tenantSlug: user.tenant_slug});
@@ -4438,10 +4435,11 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         }
       }
       if (body.center_name !== undefined && cleanText(String(body.center_name), 140).length >= 2) {
-        await db
-          .prepare(`UPDATE tenants SET name = ?, updated_at = datetime('now') WHERE id = ?`)
-          .bind(cleanText(String(body.center_name), 140), tenantId)
-          .run();
+        const hasTenantUpdatedAt = await columnExists(db, 'tenants', 'updated_at');
+        await db.prepare(hasTenantUpdatedAt
+          ? `UPDATE tenants SET name = ?, updated_at = datetime('now') WHERE id = ?`
+          : 'UPDATE tenants SET name = ? WHERE id = ?'
+        ).bind(cleanText(String(body.center_name), 140), tenantId).run();
       }
       await writeAuditLog(db, {
         tenantId,
@@ -4456,9 +4454,12 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
     if (path === '/settings/backup' && method === 'GET') {
       if (!hasRole(user, ['admin'])) return json({error: 'غير مصرح.'}, 403);
+      const settingsQuery = await tableExists(db, 'tenant_settings')
+        ? db.prepare('SELECT * FROM tenant_settings WHERE tenant_id = ?').bind(tenantId).all()
+        : db.prepare('SELECT * FROM settings WHERE tenant_id = ? OR tenant_id IS NULL').bind(tenantId).all();
       const [settings, teachers, groups, students, student_groups, student_registration_requests, attendance, monthly_fees, payments, payment_reversals] =
         await Promise.all([
-          db.prepare('SELECT * FROM tenant_settings WHERE tenant_id = ?').bind(tenantId).all(),
+          Promise.resolve(settingsQuery),
           db.prepare('SELECT * FROM teachers WHERE tenant_id = ?').bind(tenantId).all(),
           db.prepare('SELECT * FROM groups WHERE tenant_id = ?').bind(tenantId).all(),
           db.prepare('SELECT * FROM students WHERE tenant_id = ?').bind(tenantId).all(),
