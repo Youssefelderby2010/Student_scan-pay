@@ -93,6 +93,7 @@ function normalizeBrandName(name?: string | null): string {
 }
 
 export default function App() {
+  const requestedTenantSlug = new URLSearchParams(window.location.search).get('tenant') || 'default';
   const [routeMode, setRouteMode] = useState<'app' | 'register'>(() =>
     window.location.pathname.startsWith('/register') ? 'register' : 'app'
   );
@@ -117,7 +118,7 @@ export default function App() {
       centerName: string;
       currencyLabel: string;
       registrationOpen: boolean;
-    }>('/api/auth/status', {skipAuth: true})
+    }>(`/api/auth/status?tenant=${encodeURIComponent(requestedTenantSlug)}`, {skipAuth: true})
       .then((res) => {
         setNeedsInitialSetup(res.needsInitialSetup);
         setCenterName(normalizeBrandName(res.centerName));
@@ -186,11 +187,10 @@ export default function App() {
   };
 
   const navigateRoute = (mode: 'app' | 'register', tenantSlug?: string) => {
-    const slugQuery =
-      mode === 'register' && tenantSlug && tenantSlug !== 'default'
-        ? `?tenant=${encodeURIComponent(tenantSlug)}`
-        : '';
-    const targetPath = mode === 'register' ? `/register${slugQuery}` : '/';
+    const slugQuery = tenantSlug && tenantSlug !== 'default'
+      ? `?tenant=${encodeURIComponent(tenantSlug)}`
+      : '';
+    const targetPath = mode === 'register' ? `/register${slugQuery}` : `/${slugQuery}`;
     if (`${window.location.pathname}${window.location.search}` !== targetPath) {
       window.history.pushState({}, '', targetPath);
     }
@@ -278,11 +278,12 @@ export default function App() {
           needsInitialSetup={needsInitialSetup}
           centerName={centerName}
           registrationOpen={registrationOpen}
+          tenantSlug={requestedTenantSlug}
           onAuthSuccess={(loggedInUser) => {
             setNeedsInitialSetup(false);
             setUser(loggedInUser);
           }}
-          onGoRegister={() => navigateRoute('register')}
+          onGoRegister={() => navigateRoute('register', requestedTenantSlug)}
         />
         <OfflineIndicator />
       </>

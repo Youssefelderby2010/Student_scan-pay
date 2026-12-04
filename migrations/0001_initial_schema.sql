@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS teachers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   teacher_code TEXT NOT NULL UNIQUE,
   full_name TEXT NOT NULL,
-  phone TEXT NOT NULL UNIQUE,
+  phone TEXT NOT NULL,
   subject TEXT DEFAULT '',
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
   notes TEXT DEFAULT '',
@@ -66,7 +66,7 @@ CREATE TABLE IF NOT EXISTS students (
 
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  username TEXT NOT NULL UNIQUE,
+  username TEXT NOT NULL,
   full_name TEXT NOT NULL,
   phone TEXT DEFAULT '',
   password_hash TEXT NOT NULL,
