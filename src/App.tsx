@@ -187,11 +187,10 @@ export default function App() {
   };
 
   const navigateRoute = (mode: 'app' | 'register', tenantSlug?: string) => {
-    const slugQuery =
-      mode === 'register' && tenantSlug && tenantSlug !== 'default'
-        ? `?tenant=${encodeURIComponent(tenantSlug)}`
-        : '';
-    const targetPath = mode === 'register' ? `/register${slugQuery}` : '/';
+    const slugQuery = tenantSlug && tenantSlug !== 'default'
+      ? `?tenant=${encodeURIComponent(tenantSlug)}`
+      : '';
+    const targetPath = mode === 'register' ? `/register${slugQuery}` : `/${slugQuery}`;
     if (`${window.location.pathname}${window.location.search}` !== targetPath) {
       window.history.pushState({}, '', targetPath);
     }
@@ -284,7 +283,7 @@ export default function App() {
             setNeedsInitialSetup(false);
             setUser(loggedInUser);
           }}
-          onGoRegister={() => navigateRoute('register')}
+          onGoRegister={() => navigateRoute('register', requestedTenantSlug)}
         />
         <OfflineIndicator />
       </>
