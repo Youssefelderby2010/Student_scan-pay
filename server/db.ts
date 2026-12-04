@@ -36,9 +36,65 @@ function runMigrations(database: Database.Database): void {
   if (usersTableExists && !isAppliedStmt.get('0001_initial_schema.sql')) {
     markAppliedStmt.run('0001_initial_schema.sql');
   }
-  if (usersTableExists) {
-    const userCols = database.prepare('PRAGMA table_info(users)').all() as Array<{name: string}>;
-    if (userCols.some((c) => c.name === 'tenant_id') && !isAppliedStmt.get('0002_saas_multi_tenant.sql')) {
+  if (usersTableExists && !isAppliedStmt.get('0002_saas_multi_tenant.sql')) {
+    // Never infer that the whole SaaS migration ran just because users.tenant_id exists.
+    // A partially-applied migration can otherwise be silently marked complete and later
+    // fail at runtime (for example: "no such column: students.tenant_id").
+    const tenantScopedTables = [
+      'users',
+      'teachers',
+      'students',
+      'groups',
+      'student_groups',
+      'student_registration_requests',
+      'attendance',
+      'monthly_fees',
+      'payments',
+      'payment_reversals',
+      'notifications',
+      'audit_logs',
+      'sessions',
+      'settings',
+    ];
+    const existingTables = new Set(
+      (database
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all() as Array<{name: string}>).map((row) => row.name)
+    );
+    const hasSaasArtifacts =
+      existingTables.has('tenants') ||
+      tenantScopedTables.some((table) => {
+        if (!existingTables.has(table)) return false;
+        const columns = database.prepare(`PRAGMA table_info("${table}")`).all() as Array<{name: string}>;
+        return columns.some((column) => column.name === 'tenant_id');
+      });
+
+    const missingTenantColumns = tenantScopedTables.filter((table) => {
+      if (!existingTables.has(table)) return true;
+      const columns = database.prepare(`PRAGMA table_info("${table}")`).all() as Array<{name: string}>;
+      return !columns.some((column) => column.name === 'tenant_id');
+    });
+    const requiredSaasTables = [
+      'tenants',
+      'platform_settings',
+      'platform_admins',
+      'tenant_settings',
+      'subscriptions',
+      'subscription_payments',
+    ];
+    const missingSaasTables = requiredSaasTables.filter((table) => !existingTables.has(table));
+
+    if (hasSaasArtifacts && (missingTenantColumns.length > 0 || missingSaasTables.length > 0)) {
+      throw new Error(
+        'Detected an incomplete Scan & Pay SaaS migration. The database was not changed. ' +
+        'Create a clean database and apply migrations/0001_initial_schema.sql followed by ' +
+        'migrations/0002_saas_multi_tenant.sql, or repair the existing database with a reviewed migration. ' +
+        `Missing tenant columns: ${missingTenantColumns.join(', ') || 'none'}; ` +
+        `missing SaaS tables: ${missingSaasTables.join(', ') || 'none'}.`
+      );
+    }
+
+    if (missingTenantColumns.length === 0 && missingSaasTables.length === 0) {
       markAppliedStmt.run('0002_saas_multi_tenant.sql');
     }
   }
