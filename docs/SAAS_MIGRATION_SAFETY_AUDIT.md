@@ -48,3 +48,13 @@ Do not assume that toggling `PRAGMA foreign_keys` is available or safe in D1. Do
 - No TypeScript build or automated test suite was run as part of this audit.
 - No live D1 schema inspection was available.
 - No migration was applied and no deployment was made.
+
+## Additional D1-specific rebuild finding
+
+Cloudflare's current D1 documentation says foreign-key enforcement is enabled for D1 operations, and recommends `PRAGMA defer_foreign_keys = ON` when a migration temporarily violates foreign keys. D1 does not allow a query or migration to switch enforcement with `PRAGMA foreign_keys`; deferral is the supported mechanism.
+
+A local SQLite reproduction with a child row referencing `students` using `ON DELETE RESTRICT` confirms that `PRAGMA defer_foreign_keys = ON` does not make `DROP TABLE students` safe: the RESTRICT action fails immediately. The app schema has multiple tables referencing students, including restrictive references. Therefore, a parent-only rebuild is not a valid D1 migration plan.
+
+A D1-compatible rebuild would require a complete dependency-aware strategy that recreates every referencing table (and all their own dependents, indexes, constraints, and triggers) in a carefully verified order, or a different data-model migration. The current repository does not contain an inspected live D1 schema dump, so generating that full migration now would be guesswork.
+
+The test script now includes a regression case for this D1-style deferred-foreign-key blocker. This remains a local SQLite semantic test, not an execution against D1 or proof of every D1 runtime behavior.
