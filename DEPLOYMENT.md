@@ -25,6 +25,7 @@
 - `APP_URL`: الرابط العام للتطبيق (مثال: `https://student-scan-pay.pages.dev`).
 - `DATABASE_PATH`: مسار ملف SQLite المحلي عند التشغيل عبر Node.js/Express (افتراضياً `./data/student_scan_pay.sqlite`).
 - `ADMIN_INITIAL_PASSWORD`: (اختياري) كلمة مرور مدير النظام الأولية عبر الخادم. في حال تركها فارغة، يعرض التطبيق شاشة **«التهيئة الأولى لإنشاء حساب المدير»** لمرة واحدة فقط ثم يُغلقها نهائياً بعد إنشاء المدير.
+- `ADMIN_RECOVERY_KEY`: (موصى به في الإنتاج) سرّ استرداد طوارئ مشفر (16 حرفاً على الأقل) لإعادة تعيين كلمة مرور المدير عند الطوارئ دون تخزين أي بيانات دخول في الواجهة الأمامية.
 
 ---
 
@@ -34,22 +35,37 @@
 ```bash
 git init
 git add .
-git commit -m "Initial Scan & Pay release"
+git commit -m "Scan & Pay SaaS Multi-Tenant release"
 git branch -M main
 git remote add origin https://github.com/<USERNAME>/student-scan-pay.git
 git push -u origin main
 ```
 
-### الخطوة 2: إنشاء قاعدة بيانات Cloudflare D1 وتطبيق الترحيل (Migrations)
+### الخطوة 2: قاعدة بيانات Cloudflare D1 والترحيلات (Migrations)
+
+#### أ) للتنصيب الجديد من الصفر:
 ```bash
 npx wrangler login
 npx wrangler d1 create student_scan_pay_db
-```
-انسخ `database_id` الناتج وضعه في ملف `wrangler.toml` مكان `REPLACE_WITH_YOUR_CLOUDFLARE_D1_DATABASE_ID`.
-
-ثم نفّذ ملف الجداول والفهارس:
-```bash
+# انسخ database_id إلى wrangler.toml ثم نفّذ الترحيلين بالترتيب:
 npx wrangler d1 execute student_scan_pay_db --remote --file=./migrations/0001_initial_schema.sql
+npx wrangler d1 execute student_scan_pay_db --remote --file=./migrations/0002_saas_multi_tenant.sql
+```
+
+#### ب) لترقية قاعدة بيانات Cloudflare D1 قائمة بالفعل إلى نظام SaaS متعدد المؤسسات (بدون فقدان أي بيانات):
+> **تنبيه هام**: لم يتم تنفيذ هذا الترحيل تلقائياً على قاعدة البيانات الإنتاجية. يجب أخذ نسخة احتياطية أولاً ثم تشغيل الترحيل يدوياً بالخطوات التالية:
+
+```bash
+# 1. أخذ نسخة احتياطية كاملة من قاعدة البيانات الإنتاجية قبل أي تعديل
+npx wrangler d1 export student_scan_pay_db --remote --output=./backup_before_0002_$(date +%F).sql
+
+# 2. تنفيذ ترحيل SaaS Multi-Tenant الآمن (إضافي بالكامل - لا يحذف أي جداول أو صفوف)
+npx wrangler d1 execute student_scan_pay_db --remote --file=./migrations/0002_saas_multi_tenant.sql
+
+# 3. التحقق من ربط جميع البيانات القائمة بالمؤسسة الافتراضية (#1) وترقية الأدمن الرئيسي إلى Super Admin
+npx wrangler d1 execute student_scan_pay_db --remote --command="SELECT id, name, slug, status FROM tenants;"
+npx wrangler d1 execute student_scan_pay_db --remote --command="SELECT pa.id, u.username, u.role, pa.is_active FROM platform_admins pa JOIN users u ON u.id = pa.user_id;"
+npx wrangler d1 execute student_scan_pay_db --remote --command="SELECT tenant_id, COUNT(*) as students_count FROM students GROUP BY tenant_id;"
 ```
 
 ### الخطوة 3: ربط GitHub بـ Cloudflare Pages

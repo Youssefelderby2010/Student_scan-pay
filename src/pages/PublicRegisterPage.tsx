@@ -65,6 +65,11 @@ async function compressImageFile(file: File): Promise<string> {
 }
 
 export const PublicRegisterPage: React.FC<Props> = ({onBackToLogin}) => {
+  const tenantSlug = useMemo(() => {
+    const params = new URLSearchParams(window.location.search);
+    return (params.get('tenant') || 'default').trim().toLowerCase() || 'default';
+  }, []);
+
   const [step, setStep] = useState<'form' | 'review' | 'done'>('form');
   const [loadingOpts, setLoadingOpts] = useState(true);
   const [registrationOpen, setRegistrationOpen] = useState(true);
@@ -99,7 +104,7 @@ export const PublicRegisterPage: React.FC<Props> = ({onBackToLogin}) => {
       currencyLabel: string;
       teachers: TeacherOpt[];
       groups: GroupOpt[];
-    }>('/api/public/registration-options', {skipAuth: true})
+    }>(`/api/public/registration-options?tenant=${encodeURIComponent(tenantSlug)}`, {skipAuth: true})
       .then((res) => {
         setRegistrationOpen(res.registrationOpen);
         const rawName = (res.centerName || '').trim();
@@ -112,11 +117,16 @@ export const PublicRegisterPage: React.FC<Props> = ({onBackToLogin}) => {
         setTeachers(res.teachers);
         setGroups(res.groups);
       })
-      .catch(() => {
-        setError('تعذر تحميل خيارات المعلمين والمجموعات. تأكد من الاتصال.');
+      .catch((err) => {
+        setRegistrationOpen(false);
+        setError(
+          err instanceof ApiError
+            ? err.message
+            : 'تعذر تحميل خيارات المعلمين والمجموعات. تأكد من صحة رابط المؤسسة.'
+        );
       })
       .finally(() => setLoadingOpts(false));
-  }, []);
+  }, [tenantSlug]);
 
   const filteredGroups = useMemo(() => {
     return groups.filter((g) => {
@@ -177,6 +187,7 @@ export const PublicRegisterPage: React.FC<Props> = ({onBackToLogin}) => {
         method: 'POST',
         skipAuth: true,
         body: {
+          tenant_slug: tenantSlug,
           full_name: fullName,
           phone,
           parent_phone: parentPhone,

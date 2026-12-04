@@ -1,7 +1,7 @@
-import {Database, Download, Eye, EyeOff, KeyRound, Plus, Shield, Users, X} from 'lucide-react';
+import {Check, Copy, Database, Download, Eye, EyeOff, KeyRound, Plus, Shield, Users, X} from 'lucide-react';
 import React, {useEffect, useState} from 'react';
 import {ApiError, apiRequest} from '../lib/api';
-import type {TeacherRecord, UserRole} from '../types';
+import type {AuthUser, TeacherRecord, UserRole} from '../types';
 import {ROLE_LABELS, formatTimeArabic} from '../types';
 
 interface StaffUser {
@@ -29,18 +29,25 @@ interface AuditLogRow {
 }
 
 interface Props {
+  user: AuthUser;
   onSettingsUpdated: () => void;
   onForceLogout?: () => void;
 }
 
-export const SettingsModule: React.FC<Props> = ({onSettingsUpdated, onForceLogout}) => {
+export const SettingsModule: React.FC<Props> = ({user, onSettingsUpdated, onForceLogout}) => {
   const [subTab, setSubTab] = useState<'general' | 'users' | 'audit' | 'free-limits'>('general');
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [staff, setStaff] = useState<StaffUser[]>([]);
   const [teachers, setTeachers] = useState<TeacherRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogRow[]>([]);
   const [saving, setSaving] = useState(false);
+  const [copiedRegLink, setCopiedRegLink] = useState(false);
   const [banner, setBanner] = useState<{type: 'success' | 'error'; text: string} | null>(null);
+
+  const tenantRegisterUrl =
+    user.tenant_slug && user.tenant_slug !== 'default'
+      ? `${window.location.origin}/register?tenant=${encodeURIComponent(user.tenant_slug)}`
+      : `${window.location.origin}/register`;
 
   // New staff user form
   const [newUsername, setNewUsername] = useState('');
@@ -341,6 +348,25 @@ export const SettingsModule: React.FC<Props> = ({onSettingsUpdated, onForceLogou
               <Download className="w-4 h-4" />
               <span>تنزيل نسخة احتياطية (JSON)</span>
             </button>
+
+            <div className="pt-4 border-t border-slate-800 space-y-2">
+              <p className="text-xs font-bold text-sky-300">رابط التسجيل الذاتي للطلاب الخاص بمؤسستك</p>
+              <p dir="ltr" className="rounded-lg border border-slate-800 bg-[#0B1124] px-3 py-2 font-mono-num text-[11px] text-slate-300 break-all text-left">
+                {tenantRegisterUrl}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(tenantRegisterUrl).catch(() => {});
+                  setCopiedRegLink(true);
+                  setTimeout(() => setCopiedRegLink(false), 2000);
+                }}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#0B1124] py-2 text-xs font-semibold text-slate-200 hover:border-violet-500/50"
+              >
+                {copiedRegLink ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedRegLink ? 'تم نسخ الرابط' : 'نسخ رابط التسجيل الذاتي'}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -394,11 +420,18 @@ export const SettingsModule: React.FC<Props> = ({onSettingsUpdated, onForceLogou
                 onChange={(e) => setNewRole(e.target.value as UserRole)}
                 className="w-full rounded-lg border border-slate-700 bg-[#0B1124] px-3 py-2 text-sm text-white"
               >
-                <option value="admin">مدير النظام (صلاحيات كاملة)</option>
+                {user.is_super_admin && (
+                  <option value="admin">مدير النظام (صلاحيات كاملة)</option>
+                )}
                 <option value="accountant">محاسب (الاشتراكات والمدفوعات والتقارير)</option>
                 <option value="attendance_operator">مسؤول الحضور (ماسح QR وسجل الحضور)</option>
                 <option value="teacher">معلم (مجموعاته وطلابه فقط)</option>
               </select>
+              {!user.is_super_admin && (
+                <p className="text-[11px] text-slate-500 mt-1">
+                  ملاحظة: إضافة حسابات مدراء المؤسسات (Admin) تتم من خلال إدارة المنصة فقط.
+                </p>
+              )}
             </div>
             {newRole === 'teacher' && (
               <div>

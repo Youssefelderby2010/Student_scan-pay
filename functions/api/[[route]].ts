@@ -36,6 +36,24 @@ export interface CFContext {
 
 type Role = 'admin' | 'teacher' | 'accountant' | 'attendance_operator' | 'student';
 
+interface TenantSubscriptionSummary {
+  id: number | null;
+  tenant_id: number;
+  plan_name: string;
+  status: 'trial' | 'active' | 'expired' | 'suspended';
+  effective_status: 'trial' | 'active' | 'expired' | 'suspended';
+  monthly_price: number;
+  currency: string;
+  trial_ends_at: string | null;
+  current_period_start: string | null;
+  current_period_end: string | null;
+  days_remaining: number;
+  is_expiring_soon: boolean;
+  is_blocked: boolean;
+  tenant_status: 'active' | 'suspended';
+  renewal_instructions: string;
+}
+
 interface AuthUser {
   id: number;
   username: string;
@@ -45,6 +63,12 @@ interface AuthUser {
   teacher_id: number | null;
   student_id: number | null;
   status: string;
+  tenant_id: number;
+  tenant_name: string;
+  tenant_slug: string;
+  tenant_status: 'active' | 'suspended';
+  is_super_admin: boolean;
+  subscription?: TenantSubscriptionSummary;
 }
 
 // ============================================================================
@@ -168,6 +192,16 @@ function cleanText(raw: unknown, maxLen = 250): string {
   return raw.trim().slice(0, maxLen);
 }
 
+function cleanSlug(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60);
+}
+
 function isValidBillingMonth(val: unknown): val is string {
   return typeof val === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(val);
 }
@@ -204,6 +238,27 @@ function parsePositiveNumber(val: unknown, fallback = 0): number {
   return Math.round(n * 100) / 100;
 }
 
+function parseSqliteDateMs(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  const iso = raw.includes('T') ? raw : `${raw.replace(' ', 'T')}Z`;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function toSqliteUtc(date: Date): string {
+  return date.toISOString().replace('T', ' ').slice(0, 19);
+}
+
+function addDaysToDate(base: Date, days: number): Date {
+  return new Date(base.getTime() + days * 86400 * 1000);
+}
+
+function addMonthsToDate(base: Date, months: number): Date {
+  const d = new Date(base.getTime());
+  d.setUTCMonth(d.getUTCMonth() + months);
+  return d;
+}
+
 function recalculateMonthlyFeeStatus(
   baseAmount: number,
   discountAmount: number,
@@ -236,22 +291,187 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown>> 
 }
 
 // ============================================================================
-// D1 Database Helpers
+// D1 Database & Multi-Tenant SaaS Helpers
 // ============================================================================
-async function getSetting(db: D1Database, key: string, defaultValue = ''): Promise<string> {
-  const row = await db.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first<{value: string}>();
+async function getSetting(db: D1Database, key: string, defaultValue = '', tenantId = 1): Promise<string> {
+  const row = await db
+    .prepare('SELECT value FROM tenant_settings WHERE tenant_id = ? AND key = ?')
+    .bind(tenantId, key)
+    .first<{value: string}>();
+  if (row) return row.value;
+  if (tenantId === 1) {
+    const fallback = await db.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first<{value: string}>();
+    if (fallback) return fallback.value;
+  }
+  return defaultValue;
+}
+
+async function setSetting(db: D1Database, key: string, value: string, tenantId = 1): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO tenant_settings (tenant_id, key, value, updated_at)
+       VALUES (?, ?, ?, datetime('now'))
+       ON CONFLICT(tenant_id, key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+    )
+    .bind(tenantId, key, value)
+    .run();
+  if (tenantId === 1) {
+    await db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at, tenant_id)
+         VALUES (?, ?, datetime('now'), 1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+      )
+      .bind(key, value)
+      .run();
+  }
+}
+
+async function getPlatformSetting(db: D1Database, key: string, defaultValue = ''): Promise<string> {
+  const row = await db
+    .prepare('SELECT value FROM platform_settings WHERE key = ?')
+    .bind(key)
+    .first<{value: string}>();
   return row ? row.value : defaultValue;
 }
 
-async function setSetting(db: D1Database, key: string, value: string): Promise<void> {
+async function setPlatformSetting(db: D1Database, key: string, value: string): Promise<void> {
   await db
     .prepare(
-      `INSERT INTO settings (key, value, updated_at)
+      `INSERT INTO platform_settings (key, value, updated_at)
        VALUES (?, ?, datetime('now'))
        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
     )
     .bind(key, value)
     .run();
+}
+
+async function seedTenantDefaultSettings(
+  db: D1Database,
+  tenantId: number,
+  tenantName: string,
+  phone = '',
+  address = ''
+): Promise<void> {
+  const currency = await getPlatformSetting(db, 'currency', 'EGP');
+  const defaults: Array<[string, string]> = [
+    ['center_name', tenantName],
+    ['center_phone', phone],
+    ['center_address', address],
+    ['currency', currency],
+    ['currency_label', 'ج.م'],
+    ['default_monthly_fee', '300'],
+    ['receipt_footer', 'شكراً لتعاونكم — Scan & Pay'],
+    ['registration_open', '1'],
+  ];
+  await db.batch(
+    defaults.map(([k, v]) =>
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO tenant_settings (tenant_id, key, value, updated_at)
+           VALUES (?, ?, ?, datetime('now'))`
+        )
+        .bind(tenantId, k, v)
+    )
+  );
+}
+
+async function evaluateTenantSubscription(
+  db: D1Database,
+  tenantId: number
+): Promise<TenantSubscriptionSummary> {
+  const [tenantRow, subRow, warningDaysStr, defaultPriceStr, currencyStr, instructions] = await Promise.all([
+    db
+      .prepare('SELECT id, name, slug, status FROM tenants WHERE id = ?')
+      .bind(tenantId)
+      .first<{id: number; name: string; slug: string; status: 'active' | 'suspended'}>(),
+    db
+      .prepare(
+        `SELECT id, tenant_id, plan_name, status, monthly_price, currency, trial_ends_at,
+                current_period_start, current_period_end
+         FROM subscriptions
+         WHERE tenant_id = ?
+         ORDER BY id DESC
+         LIMIT 1`
+      )
+      .bind(tenantId)
+      .first<{
+        id: number;
+        tenant_id: number;
+        plan_name: string;
+        status: 'trial' | 'active' | 'expired' | 'suspended';
+        monthly_price: number;
+        currency: string;
+        trial_ends_at: string | null;
+        current_period_start: string;
+        current_period_end: string;
+      }>(),
+    getPlatformSetting(db, 'expiry_warning_days', '3'),
+    getPlatformSetting(db, 'default_monthly_price', '300'),
+    getPlatformSetting(db, 'currency', 'EGP'),
+    getPlatformSetting(
+      db,
+      'renewal_instructions',
+      'قم بتحويل قيمة الاشتراك عبر فودافون كاش أو إنستاباي ثم أرسل طلب التجديد مع رقم العملية ليتم التفعيل فوراً.'
+    ),
+  ]);
+
+  const warningDays = Math.max(1, Math.floor(Number(warningDaysStr) || 3));
+  const defaultPrice = parsePositiveNumber(defaultPriceStr, 300);
+  const tenantStatus: 'active' | 'suspended' = tenantRow?.status === 'suspended' ? 'suspended' : 'active';
+
+  if (!subRow) {
+    return {
+      id: null,
+      tenant_id: tenantId,
+      plan_name: 'monthly',
+      status: 'expired',
+      effective_status: tenantStatus === 'suspended' ? 'suspended' : 'expired',
+      monthly_price: defaultPrice,
+      currency: currencyStr || 'EGP',
+      trial_ends_at: null,
+      current_period_start: null,
+      current_period_end: null,
+      days_remaining: 0,
+      is_expiring_soon: false,
+      is_blocked: true,
+      tenant_status: tenantStatus,
+      renewal_instructions: instructions,
+    };
+  }
+
+  const endRef = subRow.status === 'trial' && subRow.trial_ends_at ? subRow.trial_ends_at : subRow.current_period_end;
+  const endMs = parseSqliteDateMs(endRef);
+  const msRemaining = endMs - Date.now();
+  const daysRemaining = msRemaining > 0 ? Math.ceil(msRemaining / 86400000) : 0;
+
+  let effectiveStatus: 'trial' | 'active' | 'expired' | 'suspended' = subRow.status;
+  if (tenantStatus === 'suspended' || subRow.status === 'suspended') {
+    effectiveStatus = 'suspended';
+  } else if (subRow.status === 'expired' || msRemaining <= 0) {
+    effectiveStatus = 'expired';
+  }
+
+  const isBlocked = effectiveStatus === 'expired' || effectiveStatus === 'suspended';
+  const isExpiringSoon = !isBlocked && daysRemaining <= warningDays;
+
+  return {
+    id: subRow.id,
+    tenant_id: tenantId,
+    plan_name: subRow.plan_name,
+    status: subRow.status,
+    effective_status: effectiveStatus,
+    monthly_price: subRow.monthly_price,
+    currency: subRow.currency || currencyStr || 'EGP',
+    trial_ends_at: subRow.trial_ends_at,
+    current_period_start: subRow.current_period_start,
+    current_period_end: subRow.current_period_end,
+    days_remaining: daysRemaining,
+    is_expiring_soon: isExpiringSoon,
+    is_blocked: isBlocked,
+    tenant_status: tenantStatus,
+    renewal_instructions: instructions,
+  };
 }
 
 async function nextD1Code(
@@ -276,6 +496,7 @@ async function nextD1Code(
 async function writeAuditLog(
   db: D1Database,
   params: {
+    tenantId?: number;
     userId?: number | null;
     action: string;
     entityType: string;
@@ -286,10 +507,11 @@ async function writeAuditLog(
 ): Promise<void> {
   await db
     .prepare(
-      `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details_json, ip_address)
-       VALUES (?, ?, ?, ?, ?, ?)`
+      `INSERT INTO audit_logs (tenant_id, user_id, action, entity_type, entity_id, details_json, ip_address)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
     )
     .bind(
+      params.tenantId ?? 1,
       params.userId ?? null,
       params.action,
       params.entityType,
@@ -300,15 +522,37 @@ async function writeAuditLog(
     .run();
 }
 
-async function createSession(db: D1Database, userId: number): Promise<string> {
+async function createSession(db: D1Database, userId: number, tenantId: number): Promise<string> {
   const rawToken = randomHex(32);
   const tokenHash = await sha256Hex(rawToken);
   const expiresAt = new Date(Date.now() + 7 * 86400 * 1000).toISOString();
   await db
-    .prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)')
-    .bind(tokenHash, userId, expiresAt)
+    .prepare('INSERT INTO sessions (token_hash, user_id, tenant_id, expires_at) VALUES (?, ?, ?, ?)')
+    .bind(tokenHash, userId, tenantId, expiresAt)
     .run();
   return rawToken;
+}
+
+async function loadAuthUserById(db: D1Database, userId: number): Promise<AuthUser | null> {
+  const row = await db
+    .prepare(
+      `SELECT u.id, u.username, u.full_name, u.phone, u.role, u.teacher_id, u.student_id, u.status,
+              u.tenant_id, t.name as tenant_name, t.slug as tenant_slug, t.status as tenant_status,
+              CASE WHEN pa.id IS NOT NULL AND pa.is_active = 1 THEN 1 ELSE 0 END as is_super_admin
+       FROM users u
+       JOIN tenants t ON t.id = u.tenant_id
+       LEFT JOIN platform_admins pa ON pa.user_id = u.id AND pa.is_active = 1
+       WHERE u.id = ?`
+    )
+    .bind(userId)
+    .first<Omit<AuthUser, 'is_super_admin' | 'subscription'> & {is_super_admin: number}>();
+  if (!row) return null;
+  const subscription = await evaluateTenantSubscription(db, row.tenant_id);
+  return {
+    ...row,
+    is_super_admin: Boolean(row.is_super_admin),
+    subscription,
+  };
 }
 
 async function authenticate(
@@ -322,13 +566,18 @@ async function authenticate(
   const tokenHash = await sha256Hex(token);
   const row = await db
     .prepare(
-      `SELECT u.id, u.username, u.full_name, u.phone, u.role, u.teacher_id, u.student_id, u.status, s.expires_at
+      `SELECT u.id, u.username, u.full_name, u.phone, u.role, u.teacher_id, u.student_id, u.status,
+              u.tenant_id, t.name as tenant_name, t.slug as tenant_slug, t.status as tenant_status,
+              CASE WHEN pa.id IS NOT NULL AND pa.is_active = 1 THEN 1 ELSE 0 END as is_super_admin,
+              s.expires_at
        FROM sessions s
        JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ?`
+       JOIN tenants t ON t.id = u.tenant_id
+       LEFT JOIN platform_admins pa ON pa.user_id = u.id AND pa.is_active = 1
+       WHERE s.token_hash = ? AND s.tenant_id = u.tenant_id`
     )
     .bind(tokenHash)
-    .first<AuthUser & {expires_at: string}>();
+    .first<Omit<AuthUser, 'is_super_admin' | 'subscription'> & {is_super_admin: number; expires_at: string}>();
 
   if (!row) return null;
   if (new Date(row.expires_at).getTime() < Date.now()) {
@@ -336,23 +585,31 @@ async function authenticate(
     return null;
   }
   if (row.status !== 'active') return null;
-  const {expires_at: _exp, ...user} = row;
-  return {user, tokenHash};
+  const {expires_at: _exp, is_super_admin, ...rest} = row;
+  const subscription = await evaluateTenantSubscription(db, rest.tenant_id);
+  return {
+    user: {
+      ...rest,
+      is_super_admin: Boolean(is_super_admin),
+      subscription,
+    },
+    tokenHash,
+  };
 }
 
 function hasRole(user: AuthUser, roles: Role[]): boolean {
   return roles.includes(user.role);
 }
 
-async function getStudentFullDetails(db: D1Database, studentId: number) {
+async function getStudentFullDetails(db: D1Database, studentId: number, tenantId: number) {
   const student = await db
     .prepare(
       `SELECT id, student_code, qr_token, full_name, phone, parent_phone,
               stage, grade, school_name, address, photo_data, status,
               custom_monthly_fee, notes, created_at, approved_at
-       FROM students WHERE id = ?`
+       FROM students WHERE id = ? AND tenant_id = ?`
     )
-    .bind(studentId)
+    .bind(studentId, tenantId)
     .first<Record<string, unknown>>();
   if (!student) return null;
 
@@ -363,55 +620,55 @@ async function getStudentFullDetails(db: D1Database, studentId: number) {
                 g.name as group_name, g.days_of_week, g.start_time, g.end_time, g.monthly_fee,
                 t.id as teacher_id, t.full_name as teacher_name, t.subject
          FROM student_groups sg
-         JOIN groups g ON g.id = sg.group_id
-         JOIN teachers t ON t.id = g.teacher_id
-         WHERE sg.student_id = ? AND sg.status = 'active'`
+         JOIN groups g ON g.id = sg.group_id AND g.tenant_id = ?
+         JOIN teachers t ON t.id = g.teacher_id AND t.tenant_id = ?
+         WHERE sg.student_id = ? AND sg.tenant_id = ? AND sg.status = 'active'`
       )
-      .bind(studentId)
+      .bind(tenantId, tenantId, studentId, tenantId)
       .all(),
     db
       .prepare(
         `SELECT a.id, a.session_date, a.scanned_at, a.method, g.name as group_name, t.full_name as teacher_name
          FROM attendance a
-         JOIN groups g ON g.id = a.group_id
-         JOIN teachers t ON t.id = g.teacher_id
-         WHERE a.student_id = ?
+         JOIN groups g ON g.id = a.group_id AND g.tenant_id = ?
+         JOIN teachers t ON t.id = g.teacher_id AND t.tenant_id = ?
+         WHERE a.student_id = ? AND a.tenant_id = ?
          ORDER BY a.session_date DESC, a.scanned_at DESC
          LIMIT 100`
       )
-      .bind(studentId)
+      .bind(tenantId, tenantId, studentId, tenantId)
       .all(),
     db
       .prepare(
         `SELECT mf.*, g.name as group_name, t.full_name as teacher_name
          FROM monthly_fees mf
-         JOIN groups g ON g.id = mf.group_id
-         JOIN teachers t ON t.id = g.teacher_id
-         WHERE mf.student_id = ?
+         JOIN groups g ON g.id = mf.group_id AND g.tenant_id = ?
+         JOIN teachers t ON t.id = g.teacher_id AND t.tenant_id = ?
+         WHERE mf.student_id = ? AND mf.tenant_id = ?
          ORDER BY mf.billing_month DESC`
       )
-      .bind(studentId)
+      .bind(tenantId, tenantId, studentId, tenantId)
       .all(),
     db
       .prepare(
         `SELECT p.*, g.name as group_name, t.full_name as teacher_name,
                 pr.reversal_number, pr.reason as reversal_reason
          FROM payments p
-         JOIN groups g ON g.id = p.group_id
-         JOIN teachers t ON t.id = p.teacher_id
-         LEFT JOIN payment_reversals pr ON pr.payment_id = p.id
-         WHERE p.student_id = ?
+         JOIN groups g ON g.id = p.group_id AND g.tenant_id = ?
+         JOIN teachers t ON t.id = p.teacher_id AND t.tenant_id = ?
+         LEFT JOIN payment_reversals pr ON pr.payment_id = p.id AND pr.tenant_id = ?
+         WHERE p.student_id = ? AND p.tenant_id = ?
          ORDER BY p.created_at DESC`
       )
-      .bind(studentId)
+      .bind(tenantId, tenantId, tenantId, studentId, tenantId)
       .all(),
     db
       .prepare(
         `SELECT
-          COALESCE((SELECT SUM(amount) FROM payments WHERE student_id = ? AND is_reversed = 0), 0) as total_paid,
-          COALESCE((SELECT SUM(remaining_amount) FROM monthly_fees WHERE student_id = ? AND status IN ('unpaid', 'partial')), 0) as outstanding_balance`
+          COALESCE((SELECT SUM(amount) FROM payments WHERE student_id = ? AND tenant_id = ? AND is_reversed = 0), 0) as total_paid,
+          COALESCE((SELECT SUM(remaining_amount) FROM monthly_fees WHERE student_id = ? AND tenant_id = ? AND status IN ('unpaid', 'partial')), 0) as outstanding_balance`
       )
-      .bind(studentId, studentId)
+      .bind(studentId, tenantId, studentId, tenantId)
       .first<{total_paid: number; outstanding_balance: number}>(),
   ]);
 
@@ -423,6 +680,17 @@ async function getStudentFullDetails(db: D1Database, studentId: number) {
     payments: paymentsRes.results,
     totals: totals || {total_paid: 0, outstanding_balance: 0},
   };
+}
+
+async function resolvePublicTenant(
+  db: D1Database,
+  slugRaw: unknown
+): Promise<{id: number; name: string; slug: string; status: 'active' | 'suspended'} | null> {
+  const slug = cleanSlug(slugRaw) || 'default';
+  return db
+    .prepare('SELECT id, name, slug, status FROM tenants WHERE slug = ? LIMIT 1')
+    .bind(slug)
+    .first<{id: number; name: string; slug: string; status: 'active' | 'suspended'}>();
 }
 
 // ============================================================================
@@ -445,15 +713,22 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     // 1. AUTHENTICATION & FIRST-RUN SETUP
     // =======================================================================
     if (path === '/auth/status' && method === 'GET') {
+      const tenantSlug = url.searchParams.get('tenant') || 'default';
+      const targetTenant = (await resolvePublicTenant(db, tenantSlug)) || {
+        id: 1,
+        name: 'Scan & Pay',
+        slug: 'default',
+        status: 'active' as const,
+      };
       const adminRow = await db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'admin'`).first<{c: number}>();
       const [rawCenterName, currencyLabel, regOpen] = await Promise.all([
-        getSetting(db, 'center_name', 'Scan & Pay'),
-        getSetting(db, 'currency_label', 'ج.م'),
-        getSetting(db, 'registration_open', '1'),
+        getSetting(db, 'center_name', targetTenant.name || 'Scan & Pay', targetTenant.id),
+        getSetting(db, 'currency_label', 'ج.م', targetTenant.id),
+        getSetting(db, 'registration_open', '1', targetTenant.id),
       ]);
       const centerName =
         !rawCenterName || /^(student\s+scan\s*&\s*pay|arqam|arqm|أرقام)$/i.test(rawCenterName.trim())
-          ? 'Scan & Pay'
+          ? targetTenant.name || 'Scan & Pay'
           : rawCenterName;
       const hasEnv = Boolean(env.ADMIN_INITIAL_PASSWORD?.trim());
       return json({
@@ -462,6 +737,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         centerName,
         currencyLabel,
         registrationOpen: regOpen === '1',
+        tenantSlug: targetTenant.slug,
       });
     }
 
@@ -490,29 +766,37 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const hashed = await hashPasswordWeb(password);
       const ins = await db
         .prepare(
-          `INSERT INTO users (username, full_name, phone, password_hash, role, status)
-           VALUES (?, ?, ?, ?, 'admin', 'active')`
+          `INSERT INTO users (tenant_id, username, full_name, phone, password_hash, role, status)
+           VALUES (1, ?, ?, ?, ?, 'admin', 'active')`
         )
         .bind(username, fullName, phone, hashed)
         .run();
       const adminId = ins.meta.last_row_id;
+
+      // Grant initial owner Super Admin access automatically
+      await db
+        .prepare(`INSERT OR IGNORE INTO platform_admins (user_id, is_active) VALUES (?, 1)`)
+        .bind(adminId)
+        .run();
+
       if (centerName) {
-        await setSetting(db, 'center_name', centerName);
+        await Promise.all([
+          setSetting(db, 'center_name', centerName, 1),
+          db.prepare(`UPDATE tenants SET name = ?, updated_at = datetime('now') WHERE id = 1`).bind(centerName).run(),
+        ]);
       }
       await writeAuditLog(db, {
+        tenantId: 1,
         userId: adminId,
         action: 'ADMIN_INITIAL_SETUP',
         entityType: 'user',
         entityId: adminId,
-        details: {username},
+        details: {username, superAdminGranted: true},
         ipAddress: ip,
       });
 
-      const token = await createSession(db, adminId);
-      const user = await db
-        .prepare('SELECT id, username, full_name, phone, role, teacher_id, student_id, status FROM users WHERE id = ?')
-        .bind(adminId)
-        .first<AuthUser>();
+      const token = await createSession(db, adminId, 1);
+      const user = await loadAuthUserById(db, adminId);
       return json({token, user}, 201);
     }
 
@@ -533,23 +817,22 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       // Optional env ADMIN_INITIAL_PASSWORD support for bootstrapping
       const envAdminPass = env.ADMIN_INITIAL_PASSWORD?.trim();
       if (envAdminPass && normalizedLower === 'admin' && password === envAdminPass) {
-        let adminRow = await db
-          .prepare(`SELECT id, username, full_name, phone, role, teacher_id, student_id, status FROM users WHERE role = 'admin' LIMIT 1`)
-          .first<AuthUser>();
-        if (!adminRow) {
+        let adminIdRow = await db
+          .prepare(`SELECT id, tenant_id FROM users WHERE role = 'admin' ORDER BY id ASC LIMIT 1`)
+          .first<{id: number; tenant_id: number}>();
+        if (!adminIdRow) {
           const hashed = await hashPasswordWeb(envAdminPass);
           const ins = await db
-            .prepare(`INSERT INTO users (username, full_name, phone, password_hash, role, status) VALUES ('admin', 'مدير النظام', '', ?, 'admin', 'active')`)
+            .prepare(`INSERT INTO users (tenant_id, username, full_name, phone, password_hash, role, status) VALUES (1, 'admin', 'مدير النظام', '', ?, 'admin', 'active')`)
             .bind(hashed)
             .run();
-          adminRow = await db
-            .prepare('SELECT id, username, full_name, phone, role, teacher_id, student_id, status FROM users WHERE id = ?')
-            .bind(ins.meta.last_row_id)
-            .first<AuthUser>();
+          await db.prepare(`INSERT OR IGNORE INTO platform_admins (user_id, is_active) VALUES (?, 1)`).bind(ins.meta.last_row_id).run();
+          adminIdRow = {id: ins.meta.last_row_id, tenant_id: 1};
         }
-        if (adminRow) {
-          const token = await createSession(db, adminRow.id);
-          return json({token, user: adminRow});
+        const adminUser = await loadAuthUserById(db, adminIdRow.id);
+        if (adminUser) {
+          const token = await createSession(db, adminUser.id, adminUser.tenant_id);
+          return json({token, user: adminUser});
         }
       }
 
@@ -557,7 +840,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         .prepare(
           `SELECT u.*, s.status as student_status
            FROM users u
-           LEFT JOIN students s ON s.id = u.student_id
+           LEFT JOIN students s ON s.id = u.student_id AND s.tenant_id = u.tenant_id
            WHERE LOWER(u.username) = ?
               OR UPPER(u.username) = ?
               OR (u.phone != '' AND u.phone = ?)
@@ -590,32 +873,25 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
 
       const userId = Number(matchedRow.id);
-      const token = await createSession(db, userId);
+      const authUser = await loadAuthUserById(db, userId);
+      if (!authUser) {
+        return json({error: 'تعذر تحميل بيانات الحساب والمؤسسة.'}, 500);
+      }
+      const token = await createSession(db, userId, authUser.tenant_id);
       await writeAuditLog(db, {
+        tenantId: authUser.tenant_id,
         userId,
         action: 'USER_LOGIN',
         entityType: 'user',
         entityId: userId,
-        details: {role: matchedRow.role},
+        details: {role: authUser.role, tenantId: authUser.tenant_id},
         ipAddress: ip,
       });
 
-      return json({
-        token,
-        user: {
-          id: userId,
-          username: matchedRow.username,
-          full_name: matchedRow.full_name,
-          phone: matchedRow.phone,
-          role: matchedRow.role,
-          teacher_id: matchedRow.teacher_id,
-          student_id: matchedRow.student_id,
-          status: matchedRow.status,
-        },
-      });
+      return json({token, user: authUser});
     }
 
-    // Public Password Reset Request (Students & Staff — zero enumeration, rate limited)
+    // Public Password Reset Request (Students & Staff — zero enumeration, rate limited, tenant-routed)
     if (path === '/auth/request-password-reset' && method === 'POST') {
       const safeIp = ip || 'unknown';
       const recentAttempts = await countRecentAuditAttempts(
@@ -652,15 +928,15 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         const phone = normalizePhone(normalized);
         const studentRow = await db
           .prepare(
-            `SELECT s.id as student_id, s.student_code, s.full_name, u.id as user_id
+            `SELECT s.id as student_id, s.tenant_id, s.student_code, s.full_name, u.id as user_id
              FROM students s
-             JOIN users u ON u.student_id = s.id AND u.role = 'student'
+             JOIN users u ON u.student_id = s.id AND u.role = 'student' AND u.tenant_id = s.tenant_id
              WHERE s.status = 'approved' AND u.status = 'active'
                AND (UPPER(s.student_code) = ? OR (s.phone != '' AND s.phone = ?))
              LIMIT 1`
           )
           .bind(upperCode, phone || '__no_phone__')
-          .first<{student_id: number; student_code: string; full_name: string; user_id: number}>();
+          .first<{student_id: number; tenant_id: number; student_code: string; full_name: string; user_id: number}>();
 
         if (studentRow) {
           const notifMsg = note
@@ -668,12 +944,13 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
             : `الطالب ${studentRow.full_name} (${studentRow.student_code}) طلب إعادة تعيين كلمة المرور.`;
           await db
             .prepare(
-              `INSERT INTO notifications (recipient_role, title, message, type, related_entity, related_id)
-               VALUES ('admin', 'طلب إعادة تعيين كلمة مرور طالب', ?, 'password_reset', 'student', ?)`
+              `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
+               VALUES (?, 'admin', 'طلب إعادة تعيين كلمة مرور طالب', ?, 'password_reset', 'student', ?)`
             )
-            .bind(notifMsg, studentRow.student_id)
+            .bind(studentRow.tenant_id, notifMsg, studentRow.student_id)
             .run();
           await writeAuditLog(db, {
+            tenantId: studentRow.tenant_id,
             userId: null,
             action: 'PASSWORD_RESET_REQUESTED',
             entityType: 'student',
@@ -683,6 +960,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           });
         } else {
           await writeAuditLog(db, {
+            tenantId: 1,
             userId: null,
             action: 'PASSWORD_RESET_REQUEST_IGNORED',
             entityType: 'auth',
@@ -698,7 +976,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const lowerUsername = normalized.toLowerCase();
       const staffRow = await db
         .prepare(
-          `SELECT id, username, full_name, role
+          `SELECT id, tenant_id, username, full_name, role
            FROM users
            WHERE LOWER(username) = ?
              AND role IN ('teacher', 'accountant', 'attendance_operator')
@@ -706,7 +984,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
            LIMIT 1`
         )
         .bind(lowerUsername)
-        .first<{id: number; username: string; full_name: string; role: string}>();
+        .first<{id: number; tenant_id: number; username: string; full_name: string; role: string}>();
 
       if (staffRow) {
         const notifMsg = note
@@ -714,12 +992,13 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           : `المستخدم ${staffRow.full_name} (${staffRow.username}) طلب إعادة تعيين كلمة المرور.`;
         await db
           .prepare(
-            `INSERT INTO notifications (recipient_role, title, message, type, related_entity, related_id)
-             VALUES ('admin', 'طلب إعادة تعيين كلمة مرور موظف/معلم', ?, 'password_reset', 'user', ?)`
+            `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
+             VALUES (?, 'admin', 'طلب إعادة تعيين كلمة مرور موظف/معلم', ?, 'password_reset', 'user', ?)`
           )
-          .bind(notifMsg, staffRow.id)
+          .bind(staffRow.tenant_id, notifMsg, staffRow.id)
           .run();
         await writeAuditLog(db, {
+          tenantId: staffRow.tenant_id,
           userId: null,
           action: 'PASSWORD_RESET_REQUESTED',
           entityType: 'user',
@@ -729,6 +1008,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         });
       } else {
         await writeAuditLog(db, {
+          tenantId: 1,
           userId: null,
           action: 'PASSWORD_RESET_REQUEST_IGNORED',
           entityType: 'auth',
@@ -777,13 +1057,14 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const [keyValid, adminUser] = await Promise.all([
         verifySecretConstantTime(recoveryKey, configuredKey),
         db
-          .prepare(`SELECT id, username, status FROM users WHERE LOWER(username) = ? AND role = 'admin' LIMIT 1`)
+          .prepare(`SELECT id, tenant_id, username, status FROM users WHERE LOWER(username) = ? AND role = 'admin' LIMIT 1`)
           .bind(username)
-          .first<{id: number; username: string; status: string}>(),
+          .first<{id: number; tenant_id: number; username: string; status: string}>(),
       ]);
 
       if (!keyValid || !adminUser || adminUser.status !== 'active') {
         await writeAuditLog(db, {
+          tenantId: adminUser?.tenant_id ?? 1,
           userId: null,
           action: 'ADMIN_RECOVERY_FAILED',
           entityType: 'auth',
@@ -803,6 +1084,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       ]);
 
       await writeAuditLog(db, {
+        tenantId: adminUser.tenant_id,
         userId: adminUser.id,
         action: 'ADMIN_PASSWORD_RECOVERED',
         entityType: 'user',
@@ -818,29 +1100,51 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     }
 
     // =======================================================================
-    // 2. PUBLIC STUDENT SELF-REGISTRATION
+    // 2. PUBLIC STUDENT SELF-REGISTRATION (TENANT-SCOPED BY SLUG)
     // =======================================================================
     if (path === '/public/registration-options' && method === 'GET') {
+      const targetTenant = await resolvePublicTenant(db, url.searchParams.get('tenant') || 'default');
+      if (!targetTenant) {
+        return json({error: 'المؤسسة غير موجودة.'}, 404);
+      }
+      const subState = await evaluateTenantSubscription(db, targetTenant.id);
+      if (subState.is_blocked) {
+        return json({
+          registrationOpen: false,
+          blocked: true,
+          centerName: targetTenant.name,
+          tenantSlug: targetTenant.slug,
+          currencyLabel: 'ج.م',
+          teachers: [],
+          groups: [],
+          error: 'التسجيل غير متاح حالياً لأن اشتراك هذه المؤسسة منتهٍ أو متوقف مؤقتاً.',
+        });
+      }
       const [regOpen, centerName, currencyLabel, teachersRes, groupsRes] = await Promise.all([
-        getSetting(db, 'registration_open', '1'),
-        getSetting(db, 'center_name', 'Scan & Pay'),
-        getSetting(db, 'currency_label', 'ج.م'),
-        db.prepare(`SELECT id, teacher_code, full_name, subject FROM teachers WHERE status = 'active' ORDER BY full_name ASC`).all(),
+        getSetting(db, 'registration_open', '1', targetTenant.id),
+        getSetting(db, 'center_name', targetTenant.name, targetTenant.id),
+        getSetting(db, 'currency_label', 'ج.م', targetTenant.id),
+        db
+          .prepare(`SELECT id, teacher_code, full_name, subject FROM teachers WHERE tenant_id = ? AND status = 'active' ORDER BY full_name ASC`)
+          .bind(targetTenant.id)
+          .all(),
         db
           .prepare(
             `SELECT g.id, g.name, g.teacher_id, t.full_name as teacher_name, g.stage, g.grade,
                     g.days_of_week, g.start_time, g.end_time, g.monthly_fee, g.max_capacity,
-                    (SELECT COUNT(*) FROM student_groups sg WHERE sg.group_id = g.id AND sg.status = 'active') as enrolled_count
+                    (SELECT COUNT(*) FROM student_groups sg WHERE sg.group_id = g.id AND sg.tenant_id = g.tenant_id AND sg.status = 'active') as enrolled_count
              FROM groups g
-             JOIN teachers t ON t.id = g.teacher_id
-             WHERE g.status = 'active' AND t.status = 'active'
+             JOIN teachers t ON t.id = g.teacher_id AND t.tenant_id = g.tenant_id
+             WHERE g.tenant_id = ? AND g.status = 'active' AND t.status = 'active'
              ORDER BY g.stage ASC, g.grade ASC, g.name ASC`
           )
+          .bind(targetTenant.id)
           .all(),
       ]);
       return json({
         registrationOpen: regOpen === '1',
         centerName,
+        tenantSlug: targetTenant.slug,
         currencyLabel,
         teachers: teachersRes.results,
         groups: groupsRes.results,
@@ -848,10 +1152,19 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     }
 
     if (path === '/public/register' && method === 'POST') {
-      if ((await getSetting(db, 'registration_open', '1')) !== '1') {
+      const body = await readJsonBody(request);
+      const targetTenant = await resolvePublicTenant(db, body.tenant_slug || url.searchParams.get('tenant') || 'default');
+      if (!targetTenant) {
+        return json({error: 'المؤسسة المحددة غير موجودة.'}, 404);
+      }
+      const pubTenantId = targetTenant.id;
+      const subState = await evaluateTenantSubscription(db, pubTenantId);
+      if (subState.is_blocked) {
+        return json({error: 'عذراً، التسجيل متوقف مؤقتاً لهذه المؤسسة حتى يتم تجديد الاشتراك.'}, 402);
+      }
+      if ((await getSetting(db, 'registration_open', '1', pubTenantId)) !== '1') {
         return json({error: 'التسجيل الذاتي مغلق حالياً من قبل الإدارة.'}, 403);
       }
-      const body = await readJsonBody(request);
       const fullName = cleanText(body.full_name, 140);
       const phone = normalizePhone(body.phone);
       const parentPhone = normalizePhone(body.parent_phone);
@@ -871,6 +1184,22 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (!consentAccepted) return json({error: 'يجب الموافقة على إقرار صحة البيانات قبل تأكيد التسجيل.'}, 400);
       if (password.length < 6) return json({error: 'يرجى اختيار كلمة مرور لحساب الطالب (6 أحرف على الأقل).'}, 400);
 
+      // Verify preferred teacher/group belong to this tenant
+      if (preferredTeacherId) {
+        const tOk = await db
+          .prepare('SELECT id FROM teachers WHERE id = ? AND tenant_id = ?')
+          .bind(preferredTeacherId, pubTenantId)
+          .first();
+        if (!tOk) return json({error: 'المعلم المختار غير تابع لهذه المؤسسة.'}, 400);
+      }
+      if (preferredGroupId) {
+        const gOk = await db
+          .prepare('SELECT id FROM groups WHERE id = ? AND tenant_id = ?')
+          .bind(preferredGroupId, pubTenantId)
+          .first();
+        if (!gOk) return json({error: 'المجموعة المختارة غير تابعة لهذه المؤسسة.'}, 400);
+      }
+
       let photoData = '';
       try {
         photoData = validatePhotoDataUrl(body.photo_data);
@@ -879,20 +1208,22 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
 
       const existingPhone = await db
-        .prepare('SELECT id, student_code, status FROM students WHERE phone = ?')
+        .prepare('SELECT id, student_code, status, tenant_id FROM students WHERE phone = ?')
         .bind(phone)
-        .first<{id: number; student_code: string; status: string}>();
+        .first<{id: number; student_code: string; status: string; tenant_id: number}>();
       if (existingPhone) {
         const msg =
-          existingPhone.status === 'pending'
-            ? `لديك طلب تسجيل سابق قيد المراجعة بكود ${existingPhone.student_code}.`
-            : `رقم الهاتف مسجل بالفعل في النظام بكود ${existingPhone.student_code}.`;
+          existingPhone.tenant_id === pubTenantId
+            ? existingPhone.status === 'pending'
+              ? `لديك طلب تسجيل سابق قيد المراجعة بكود ${existingPhone.student_code}.`
+              : `رقم الهاتف مسجل بالفعل في النظام بكود ${existingPhone.student_code}.`
+            : 'رقم الهاتف مسجل مسبقاً في المنصة. يرجى استخدام رقم آخر أو مراجعة الإدارة.';
         return json({error: msg}, 409);
       }
 
       const existingSame = await db
-        .prepare('SELECT id, student_code FROM students WHERE full_name = ? AND parent_phone = ?')
-        .bind(fullName, parentPhone)
+        .prepare('SELECT id, student_code FROM students WHERE tenant_id = ? AND full_name = ? AND parent_phone = ?')
+        .bind(pubTenantId, fullName, parentPhone)
         .first<{id: number; student_code: string}>();
       if (existingSame) {
         return json({error: `يوجد تسجيل مطابق بالفعل لهذا الطالب ورقم ولي الأمر (${existingSame.student_code}).`}, 409);
@@ -905,27 +1236,28 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const ins = await db
         .prepare(
           `INSERT INTO students (
-            student_code, qr_token, full_name, phone, parent_phone,
+            tenant_id, student_code, qr_token, full_name, phone, parent_phone,
             stage, grade, school_name, address, photo_data, status, consent_accepted
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1)`
         )
-        .bind(studentCode, qrToken, fullName, phone, parentPhone, stage, grade, schoolName, address, photoData)
+        .bind(pubTenantId, studentCode, qrToken, fullName, phone, parentPhone, stage, grade, schoolName, address, photoData)
         .run();
       const studentId = ins.meta.last_row_id;
 
       await db.batch([
         db
-          .prepare(`INSERT INTO users (username, full_name, phone, password_hash, role, student_id, status) VALUES (?, ?, ?, ?, 'student', ?, 'pending')`)
-          .bind(studentCode, fullName, phone, passHash, studentId),
+          .prepare(`INSERT INTO users (tenant_id, username, full_name, phone, password_hash, role, student_id, status) VALUES (?, ?, ?, ?, ?, 'student', ?, 'pending')`)
+          .bind(pubTenantId, studentCode, fullName, phone, passHash, studentId),
         db
-          .prepare(`INSERT INTO student_registration_requests (student_id, preferred_teacher_id, preferred_group_id, status) VALUES (?, ?, ?, 'pending')`)
-          .bind(studentId, preferredTeacherId, preferredGroupId),
+          .prepare(`INSERT INTO student_registration_requests (tenant_id, student_id, preferred_teacher_id, preferred_group_id, status) VALUES (?, ?, ?, ?, 'pending')`)
+          .bind(pubTenantId, studentId, preferredTeacherId, preferredGroupId),
         db
-          .prepare(`INSERT INTO notifications (recipient_role, title, message, type, related_entity, related_id) VALUES ('admin', 'طلب تسجيل طالب جديد', ?, 'registration', 'student', ?)`)
-          .bind(`قام الطالب ${fullName} بالتسجيل (${studentCode}) وبانتظار موافقة الإدارة.`, studentId),
+          .prepare(`INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id) VALUES (?, 'admin', 'طلب تسجيل طالب جديد', ?, 'registration', 'student', ?)`)
+          .bind(pubTenantId, `قام الطالب ${fullName} بالتسجيل (${studentCode}) وبانتظار موافقة الإدارة.`, studentId),
       ]);
 
       await writeAuditLog(db, {
+        tenantId: pubTenantId,
         action: 'STUDENT_SELF_REGISTERED',
         entityType: 'student',
         entityId: studentId,
@@ -946,13 +1278,14 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     }
 
     // =======================================================================
-    // AUTHENTICATED ENDPOINTS GUARD
+    // AUTHENTICATED ENDPOINTS GUARD (SERVER-DERIVED tenant_id)
     // =======================================================================
     const auth = await authenticate(request, db);
     if (!auth) {
       return json({error: 'يرجى تسجيل الدخول أولاً.'}, 401);
     }
     const {user, tokenHash} = auth;
+    const tenantId = user.tenant_id;
 
     if (path === '/auth/logout' && method === 'POST') {
       await db.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
@@ -961,14 +1294,973 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
     if (path === '/auth/me' && method === 'GET') {
       const [centerName, currencyLabel] = await Promise.all([
-        getSetting(db, 'center_name', 'Scan & Pay'),
-        getSetting(db, 'currency_label', 'ج.م'),
+        getSetting(db, 'center_name', user.tenant_name || 'Scan & Pay', tenantId),
+        getSetting(db, 'currency_label', 'ج.م', tenantId),
       ]);
       return json({user, centerName, currencyLabel});
     }
 
     // =======================================================================
-    // 3. DASHBOARD & NOTIFICATIONS
+    // TENANT SUBSCRIPTION STATUS & MANUAL RENEWAL (ALLOWED EVEN WHEN EXPIRED)
+    // =======================================================================
+    if (path === '/tenant/subscription' && method === 'GET') {
+      const [tenantRow, subscription, paymentsRes] = await Promise.all([
+        db
+          .prepare('SELECT id, name, slug, phone, email, address, status, created_at FROM tenants WHERE id = ?')
+          .bind(tenantId)
+          .first(),
+        evaluateTenantSubscription(db, tenantId),
+        db
+          .prepare(
+            `SELECT sp.*, u1.full_name as submitted_by_name, u2.full_name as reviewed_by_name
+             FROM subscription_payments sp
+             LEFT JOIN users u1 ON u1.id = sp.submitted_by
+             LEFT JOIN users u2 ON u2.id = sp.reviewed_by
+             WHERE sp.tenant_id = ?
+             ORDER BY sp.created_at DESC LIMIT 50`
+          )
+          .bind(tenantId)
+          .all(),
+      ]);
+      return json({
+        tenant: tenantRow,
+        subscription,
+        payments: paymentsRes.results,
+      });
+    }
+
+    if (path === '/tenant/subscription/renew-request' && method === 'POST') {
+      if (!hasRole(user, ['admin'])) {
+        return json({error: 'إرسال طلبات تجديد الاشتراك متاح لمدير المؤسسة فقط.'}, 403);
+      }
+      const body = await readJsonBody(request);
+      const subscription = await evaluateTenantSubscription(db, tenantId);
+      const periodMonths = Math.max(1, Math.min(24, Math.floor(Number(body.period_months) || 1)));
+      const amount = parsePositiveNumber(body.amount, subscription.monthly_price * periodMonths);
+      const paymentMethod = cleanText(body.payment_method || 'vodafone_cash', 60) || 'vodafone_cash';
+      const paymentDate = isValidIsoDate(body.payment_date) ? body.payment_date : getTodayIsoDate();
+      const referenceNote = cleanText(body.reference_note, 300);
+
+      if (amount <= 0) {
+        return json({error: 'يرجى إدخال مبلغ دفع صحيح أكبر من صفر.'}, 400);
+      }
+
+      const ins = await db
+        .prepare(
+          `INSERT INTO subscription_payments (
+            tenant_id, subscription_id, amount, currency, payment_method, payment_date,
+            period_months, reference_note, status, submitted_by
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', ?)`
+        )
+        .bind(
+          tenantId,
+          subscription.id,
+          amount,
+          subscription.currency,
+          paymentMethod,
+          paymentDate,
+          periodMonths,
+          referenceNote,
+          user.id
+        )
+        .run();
+
+      await db
+        .prepare(
+          `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
+           VALUES (1, 'admin', 'طلب تجديد اشتراك مؤسسة', ?, 'subscription_renewal', 'tenant', ?)`
+        )
+        .bind(
+          `قدّمت مؤسسة "${user.tenant_name}" طلب تجديد لمدة ${periodMonths} شهر بمبلغ ${amount} ${subscription.currency}.`,
+          tenantId
+        )
+        .run();
+
+      await writeAuditLog(db, {
+        tenantId,
+        userId: user.id,
+        action: 'TENANT_RENEWAL_REQUESTED',
+        entityType: 'subscription_payment',
+        entityId: ins.meta.last_row_id,
+        details: {amount, periodMonths, paymentMethod, paymentDate, referenceNote},
+        ipAddress: ip,
+      });
+
+      return json(
+        {
+          id: ins.meta.last_row_id,
+          status: 'pending_review',
+          message: 'تم إرسال طلب تجديد الاشتراك بنجاح. سيتم تفعيل المؤسسة فور مراجعة وتأكيد الدفع من إدارة المنصة.',
+        },
+        201
+      );
+    }
+
+    // =======================================================================
+    // SUPER ADMIN PLATFORM MANAGEMENT (/api/super-admin/*)
+    // Strictly guarded by platform_admins verification (never bypassed)
+    // =======================================================================
+    let m: RegExpMatchArray | null;
+    if (path.startsWith('/super-admin')) {
+      if (!user.is_super_admin) {
+        return json({error: 'غير مصرح. هذه اللوحة مخصصة لصاحب المنصة (Super Admin) فقط.'}, 403);
+      }
+
+      if (path === '/super-admin/overview' && method === 'GET') {
+        const [tenantsRes, usersCount, studentsCount, revRow, pendingPaysRes, defaultPrice, trialDays, warningDays, currency, instructions] =
+          await Promise.all([
+            db.prepare('SELECT id, name, slug, phone, email, status, created_at FROM tenants ORDER BY id ASC').all<{
+              id: number;
+              name: string;
+              slug: string;
+              phone: string;
+              email: string;
+              status: 'active' | 'suspended';
+              created_at: string;
+            }>(),
+            db.prepare('SELECT COUNT(*) as c FROM users').first<{c: number}>(),
+            db.prepare(`SELECT COUNT(*) as c FROM students WHERE status != 'archived'`).first<{c: number}>(),
+            db
+              .prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM subscription_payments WHERE status = 'approved'`)
+              .first<{total: number}>(),
+            db
+              .prepare(
+                `SELECT sp.*, t.name as tenant_name, t.slug as tenant_slug, u.full_name as submitted_by_name
+                 FROM subscription_payments sp
+                 JOIN tenants t ON t.id = sp.tenant_id
+                 LEFT JOIN users u ON u.id = sp.submitted_by
+                 WHERE sp.status = 'pending_review'
+                 ORDER BY sp.created_at DESC LIMIT 20`
+              )
+              .all(),
+            getPlatformSetting(db, 'default_monthly_price', '300'),
+            getPlatformSetting(db, 'trial_days', '7'),
+            getPlatformSetting(db, 'expiry_warning_days', '3'),
+            getPlatformSetting(db, 'currency', 'EGP'),
+            getPlatformSetting(db, 'renewal_instructions', ''),
+          ]);
+
+        let activeTenants = 0;
+        let trialTenants = 0;
+        let expiredTenants = 0;
+        let suspendedTenants = 0;
+        const expiringSoonTenants: Array<Record<string, unknown>> = [];
+
+        for (const t of tenantsRes.results) {
+          const sub = await evaluateTenantSubscription(db, t.id);
+          if (sub.effective_status === 'active') activeTenants++;
+          else if (sub.effective_status === 'trial') trialTenants++;
+          else if (sub.effective_status === 'suspended') suspendedTenants++;
+          else expiredTenants++;
+
+          if (sub.is_expiring_soon || sub.is_blocked) {
+            expiringSoonTenants.push({
+              id: t.id,
+              name: t.name,
+              slug: t.slug,
+              phone: t.phone,
+              effective_status: sub.effective_status,
+              days_remaining: sub.days_remaining,
+              current_period_end: sub.status === 'trial' && sub.trial_ends_at ? sub.trial_ends_at : sub.current_period_end,
+            });
+          }
+        }
+
+        return json({
+          kpis: {
+            totalTenants: tenantsRes.results.length,
+            activeTenants,
+            trialTenants,
+            expiredTenants,
+            suspendedTenants,
+            totalUsers: usersCount?.c || 0,
+            totalStudents: studentsCount?.c || 0,
+            totalRevenue: revRow?.total || 0,
+            pendingPaymentsCount: pendingPaysRes.results.length,
+          },
+          pricing: {
+            default_monthly_price: parsePositiveNumber(defaultPrice, 300),
+            trial_days: Math.max(1, Math.floor(Number(trialDays) || 7)),
+            expiry_warning_days: Math.max(1, Math.floor(Number(warningDays) || 3)),
+            currency: currency || 'EGP',
+            renewal_instructions: instructions,
+          },
+          expiringSoonTenants,
+          pendingPayments: pendingPaysRes.results,
+        });
+      }
+
+      if (path === '/super-admin/pricing' && method === 'PUT') {
+        const body = await readJsonBody(request);
+        if (body.default_monthly_price !== undefined) {
+          const price = parsePositiveNumber(body.default_monthly_price, 300);
+          if (price <= 0) return json({error: 'سعر الاشتراك الشهري يجب أن يكون أكبر من صفر.'}, 400);
+          await setPlatformSetting(db, 'default_monthly_price', String(price));
+        }
+        if (body.trial_days !== undefined) {
+          const days = Math.max(1, Math.min(90, Math.floor(Number(body.trial_days) || 7)));
+          await setPlatformSetting(db, 'trial_days', String(days));
+        }
+        if (body.expiry_warning_days !== undefined) {
+          const wDays = Math.max(1, Math.min(30, Math.floor(Number(body.expiry_warning_days) || 3)));
+          await setPlatformSetting(db, 'expiry_warning_days', String(wDays));
+        }
+        if (body.renewal_instructions !== undefined) {
+          await setPlatformSetting(db, 'renewal_instructions', cleanText(body.renewal_instructions, 500));
+        }
+        await writeAuditLog(db, {
+          tenantId: 1,
+          userId: user.id,
+          action: 'SUPER_ADMIN_UPDATE_PRICING',
+          entityType: 'platform_settings',
+          details: body,
+          ipAddress: ip,
+        });
+        return json({success: true, message: 'تم تحديث إعدادات التسعير والاشتراكات للمنصة بنجاح.'});
+      }
+
+      if (path === '/super-admin/tenants' && method === 'GET') {
+        const rows = await db
+          .prepare(
+            `SELECT t.*,
+                    (SELECT COUNT(*) FROM users u WHERE u.tenant_id = t.id) as user_count,
+                    (SELECT COUNT(*) FROM students s WHERE s.tenant_id = t.id AND s.status != 'archived') as student_count,
+                    (SELECT COUNT(*) FROM teachers tc WHERE tc.tenant_id = t.id AND tc.status = 'active') as teacher_count,
+                    (SELECT COUNT(*) FROM groups g WHERE g.tenant_id = t.id AND g.status != 'archived') as group_count,
+                    (SELECT u.full_name FROM users u WHERE u.tenant_id = t.id AND u.role = 'admin' ORDER BY u.id ASC LIMIT 1) as admin_name,
+                    (SELECT u.username FROM users u WHERE u.tenant_id = t.id AND u.role = 'admin' ORDER BY u.id ASC LIMIT 1) as admin_username
+             FROM tenants t
+             ORDER BY t.id DESC`
+          )
+          .all<Record<string, unknown>>();
+
+        const enriched = await Promise.all(
+          rows.results.map(async (t) => ({
+            ...t,
+            subscription: await evaluateTenantSubscription(db, Number(t.id)),
+          }))
+        );
+        return json({tenants: enriched});
+      }
+
+      if (path === '/super-admin/tenants' && method === 'POST') {
+        const body = await readJsonBody(request);
+        const name = cleanText(body.name, 140);
+        const slugInput = cleanSlug(body.slug || name);
+        const slug = slugInput || `org-${randomHex(3)}`;
+        const phone = normalizePhone(body.phone || '');
+        const email = cleanText(body.email || '', 140);
+        const address = cleanText(body.address || '', 240);
+
+        const adminFullName = cleanText(body.admin_full_name, 120);
+        const adminUsername = cleanText(body.admin_username, 80).toLowerCase();
+        const adminPhone = normalizePhone(body.admin_phone || phone);
+        const adminPassword = typeof body.admin_password === 'string' ? body.admin_password : '';
+
+        const planMode = body.plan_mode === 'active' ? 'active' : 'trial';
+        const periodMonths = Math.max(1, Math.min(36, Math.floor(Number(body.period_months) || 1)));
+
+        if (name.length < 2) return json({error: 'يرجى إدخال اسم المؤسسة (حرفان على الأقل).'}, 400);
+        if (!/^[a-z0-9-]{2,60}$/.test(slug)) {
+          return json({error: 'معرّف الرابط (Slug) يجب أن يحتوي على أحرف إنجليزية صغيرة وأرقام وشرطة فقط.'}, 400);
+        }
+        if (adminFullName.length < 3) return json({error: 'يرجى إدخال اسم مدير المؤسسة (3 أحرف على الأقل).'}, 400);
+        if (!/^[a-z0-9._@-]{3,80}$/.test(adminUsername)) {
+          return json({error: 'اسم مستخدم المدير غير صالح (3 أحرف إنجليزية أو أرقام على الأقل).'}, 400);
+        }
+        if (adminPassword.length < 6) {
+          return json({error: 'كلمة مرور مدير المؤسسة يجب أن لا تقل عن 6 أحرف.'}, 400);
+        }
+
+        const [dupSlug, dupUser, defaultPriceStr, trialDaysStr, currency] = await Promise.all([
+          db.prepare('SELECT id FROM tenants WHERE slug = ?').bind(slug).first(),
+          db.prepare('SELECT id FROM users WHERE LOWER(username) = ?').bind(adminUsername).first(),
+          getPlatformSetting(db, 'default_monthly_price', '300'),
+          getPlatformSetting(db, 'trial_days', '7'),
+          getPlatformSetting(db, 'currency', 'EGP'),
+        ]);
+        if (dupSlug) return json({error: 'معرّف المؤسسة (Slug) مستخدم بالفعل، يرجى اختيار معرّف آخر.'}, 409);
+        if (dupUser) return json({error: 'اسم مستخدم المدير مستخدم بالفعل في المنصة.'}, 409);
+
+        const monthlyPrice =
+          body.monthly_price !== undefined && body.monthly_price !== ''
+            ? parsePositiveNumber(body.monthly_price, parsePositiveNumber(defaultPriceStr, 300))
+            : parsePositiveNumber(defaultPriceStr, 300);
+        const trialDays = Math.max(1, Math.floor(Number(body.trial_days || trialDaysStr) || 7));
+
+        const tIns = await db
+          .prepare(
+            `INSERT INTO tenants (name, slug, phone, email, address, status)
+             VALUES (?, ?, ?, ?, ?, 'active')`
+          )
+          .bind(name, slug, phone, email, address)
+          .run();
+        const newTenantId = Number(tIns.meta.last_row_id);
+
+        const passHash = await hashPasswordWeb(adminPassword);
+        const uIns = await db
+          .prepare(
+            `INSERT INTO users (tenant_id, username, full_name, phone, password_hash, role, status)
+             VALUES (?, ?, ?, ?, ?, 'admin', 'active')`
+          )
+          .bind(newTenantId, adminUsername, adminFullName, adminPhone, passHash)
+          .run();
+        const newAdminId = Number(uIns.meta.last_row_id);
+
+        const now = new Date();
+        const periodStart = toSqliteUtc(now);
+        const endDate =
+          planMode === 'active' ? addMonthsToDate(now, periodMonths) : addDaysToDate(now, trialDays);
+        const periodEnd = toSqliteUtc(endDate);
+        const trialEndsAt = planMode === 'trial' ? periodEnd : null;
+
+        await db
+          .prepare(
+            `INSERT INTO subscriptions (
+              tenant_id, plan_name, status, monthly_price, currency,
+              trial_ends_at, current_period_start, current_period_end, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            newTenantId,
+            planMode === 'active' ? 'monthly' : 'trial_7d',
+            planMode,
+            monthlyPrice,
+            currency || 'EGP',
+            trialEndsAt,
+            periodStart,
+            periodEnd,
+            planMode === 'active' ? 'تم الإنشاء باشتراك مفعل' : `فترة تجريبية مجانية (${trialDays} أيام)`
+          )
+          .run();
+
+        await seedTenantDefaultSettings(db, newTenantId, name, phone, address);
+
+        await writeAuditLog(db, {
+          tenantId: 1,
+          userId: user.id,
+          action: 'SUPER_ADMIN_CREATE_TENANT',
+          entityType: 'tenant',
+          entityId: newTenantId,
+          details: {name, slug, adminUsername, planMode, monthlyPrice},
+          ipAddress: ip,
+        });
+
+        const subscription = await evaluateTenantSubscription(db, newTenantId);
+        return json(
+          {
+            tenant: {id: newTenantId, name, slug, phone, email, address, status: 'active'},
+            admin: {id: newAdminId, username: adminUsername, full_name: adminFullName},
+            subscription,
+            message: `تم إنشاء مؤسسة "${name}" وحساب المدير بنجاح.`,
+          },
+          201
+        );
+      }
+
+      if ((m = path.match(/^\/super-admin\/tenants\/(\d+)$/)) && method === 'GET') {
+        const targetTenantId = Number(m[1]);
+        const tenantRow = await db.prepare('SELECT * FROM tenants WHERE id = ?').bind(targetTenantId).first();
+        if (!tenantRow) return json({error: 'المؤسسة غير موجودة.'}, 404);
+
+        const [subscription, usersRes, countsRow, paymentsRes] = await Promise.all([
+          evaluateTenantSubscription(db, targetTenantId),
+          db
+            .prepare(
+              `SELECT u.id, u.username, u.full_name, u.phone, u.role, u.status, u.created_at,
+                      CASE WHEN pa.id IS NOT NULL AND pa.is_active = 1 THEN 1 ELSE 0 END as is_super_admin
+               FROM users u
+               LEFT JOIN platform_admins pa ON pa.user_id = u.id AND pa.is_active = 1
+               WHERE u.tenant_id = ? AND u.role != 'student'
+               ORDER BY CASE WHEN u.role = 'admin' THEN 0 ELSE 1 END, u.id ASC`
+            )
+            .bind(targetTenantId)
+            .all(),
+          db
+            .prepare(
+              `SELECT
+                (SELECT COUNT(*) FROM students WHERE tenant_id = ? AND status != 'archived') as students,
+                (SELECT COUNT(*) FROM teachers WHERE tenant_id = ? AND status = 'active') as teachers,
+                (SELECT COUNT(*) FROM groups WHERE tenant_id = ? AND status != 'archived') as groups,
+                (SELECT COUNT(*) FROM payments WHERE tenant_id = ? AND is_reversed = 0) as payments`
+            )
+            .bind(targetTenantId, targetTenantId, targetTenantId, targetTenantId)
+            .first(),
+          db
+            .prepare(
+              `SELECT sp.*, u1.full_name as submitted_by_name, u2.full_name as reviewed_by_name
+               FROM subscription_payments sp
+               LEFT JOIN users u1 ON u1.id = sp.submitted_by
+               LEFT JOIN users u2 ON u2.id = sp.reviewed_by
+               WHERE sp.tenant_id = ?
+               ORDER BY sp.created_at DESC LIMIT 50`
+            )
+            .bind(targetTenantId)
+            .all(),
+        ]);
+
+        return json({
+          tenant: tenantRow,
+          subscription,
+          users: usersRes.results,
+          counts: countsRow,
+          payments: paymentsRes.results,
+        });
+      }
+
+      if ((m = path.match(/^\/super-admin\/tenants\/(\d+)$/)) && method === 'PUT') {
+        const targetTenantId = Number(m[1]);
+        const existing = await db
+          .prepare('SELECT * FROM tenants WHERE id = ?')
+          .bind(targetTenantId)
+          .first<{id: number; name: string; slug: string; phone: string; email: string; address: string; status: string}>();
+        if (!existing) return json({error: 'المؤسسة غير موجودة.'}, 404);
+
+        const body = await readJsonBody(request);
+        const name = cleanText(body.name ?? existing.name, 140);
+        const slug = body.slug !== undefined ? cleanSlug(body.slug) : existing.slug;
+        const phone = body.phone !== undefined ? normalizePhone(body.phone) : existing.phone;
+        const email = body.email !== undefined ? cleanText(body.email, 140) : existing.email;
+        const address = body.address !== undefined ? cleanText(body.address, 240) : existing.address;
+        const status = body.status === 'suspended' ? 'suspended' : body.status === 'active' ? 'active' : existing.status;
+
+        if (name.length < 2) return json({error: 'اسم المؤسسة غير صالح.'}, 400);
+        if (!slug || !/^[a-z0-9-]{2,60}$/.test(slug)) return json({error: 'معرّف الرابط (Slug) غير صالح.'}, 400);
+        if (targetTenantId === user.tenant_id && status === 'suspended') {
+          return json({error: 'لا يمكنك إيقاف مؤسسة المالك الأساسية الحالية.'}, 400);
+        }
+        if (slug !== existing.slug) {
+          const dup = await db
+            .prepare('SELECT id FROM tenants WHERE slug = ? AND id != ?')
+            .bind(slug, targetTenantId)
+            .first();
+          if (dup) return json({error: 'معرّف الرابط مستخدم لمؤسسة أخرى.'}, 409);
+        }
+
+        await db
+          .prepare(
+            `UPDATE tenants SET name = ?, slug = ?, phone = ?, email = ?, address = ?, status = ?, updated_at = datetime('now')
+             WHERE id = ?`
+          )
+          .bind(name, slug, phone, email, address, status, targetTenantId)
+          .run();
+
+        if (body.name !== undefined) {
+          await setSetting(db, 'center_name', name, targetTenantId);
+        }
+        if (body.monthly_price !== undefined && body.monthly_price !== '') {
+          const price = parsePositiveNumber(body.monthly_price, 0);
+          if (price > 0) {
+            await db
+              .prepare(
+                `UPDATE subscriptions SET monthly_price = ?, updated_at = datetime('now')
+                 WHERE id = (SELECT id FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1)`
+              )
+              .bind(price, targetTenantId)
+              .run();
+          }
+        }
+
+        await writeAuditLog(db, {
+          tenantId: 1,
+          userId: user.id,
+          action: 'SUPER_ADMIN_UPDATE_TENANT',
+          entityType: 'tenant',
+          entityId: targetTenantId,
+          details: {name, slug, status},
+          ipAddress: ip,
+        });
+
+        return json({success: true, message: 'تم تحديث بيانات المؤسسة بنجاح.'});
+      }
+
+      if ((m = path.match(/^\/super-admin\/tenants\/(\d+)\/admins$/)) && method === 'POST') {
+        const targetTenantId = Number(m[1]);
+        const tenantRow = await db.prepare('SELECT id FROM tenants WHERE id = ?').bind(targetTenantId).first();
+        if (!tenantRow) return json({error: 'المؤسسة غير موجودة.'}, 404);
+
+        const body = await readJsonBody(request);
+        const fullName = cleanText(body.full_name, 120);
+        const username = cleanText(body.username, 80).toLowerCase();
+        const phone = normalizePhone(body.phone || '');
+        const password = typeof body.password === 'string' ? body.password : '';
+
+        if (fullName.length < 3 || !/^[a-z0-9._@-]{3,80}$/.test(username) || password.length < 6) {
+          return json({error: 'يرجى إدخال الاسم الكامل واسم مستخدم إنجليزي وكلمة مرور (6 أحرف على الأقل).'}, 400);
+        }
+        if (await db.prepare('SELECT id FROM users WHERE LOWER(username) = ?').bind(username).first()) {
+          return json({error: 'اسم المستخدم مستخدم بالفعل.'}, 409);
+        }
+        const passHash = await hashPasswordWeb(password);
+        const ins = await db
+          .prepare(
+            `INSERT INTO users (tenant_id, username, full_name, phone, password_hash, role, status)
+             VALUES (?, ?, ?, ?, ?, 'admin', 'active')`
+          )
+          .bind(targetTenantId, username, fullName, phone, passHash)
+          .run();
+
+        await writeAuditLog(db, {
+          tenantId: targetTenantId,
+          userId: user.id,
+          action: 'SUPER_ADMIN_CREATE_TENANT_ADMIN',
+          entityType: 'user',
+          entityId: ins.meta.last_row_id,
+          details: {targetTenantId, username},
+          ipAddress: ip,
+        });
+
+        return json({id: ins.meta.last_row_id, message: 'تم إنشاء حساب مدير المؤسسة بنجاح.'}, 201);
+      }
+
+      if ((m = path.match(/^\/super-admin\/tenants\/(\d+)\/users\/(\d+)\/reset-password$/)) && method === 'POST') {
+        const targetTenantId = Number(m[1]);
+        const targetUserId = Number(m[2]);
+        const body = await readJsonBody(request);
+        const newPassword = typeof body.new_password === 'string' ? body.new_password.trim() : '';
+        if (newPassword.length < 6) return json({error: 'كلمة المرور يجب أن لا تقل عن 6 أحرف.'}, 400);
+
+        const targetUser = await db
+          .prepare('SELECT id, username, full_name FROM users WHERE id = ? AND tenant_id = ?')
+          .bind(targetUserId, targetTenantId)
+          .first<{id: number; username: string; full_name: string}>();
+        if (!targetUser) return json({error: 'المستخدم غير موجود ضمن هذه المؤسسة.'}, 404);
+
+        const passHash = await hashPasswordWeb(newPassword);
+        await db.batch([
+          db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).bind(passHash, targetUserId),
+          db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(targetUserId),
+        ]);
+        await writeAuditLog(db, {
+          tenantId: targetTenantId,
+          userId: user.id,
+          action: 'SUPER_ADMIN_RESET_PASSWORD',
+          entityType: 'user',
+          entityId: targetUserId,
+          details: {targetTenantId, username: targetUser.username},
+          ipAddress: ip,
+        });
+        return json({success: true, message: `تم إعادة تعيين كلمة مرور ${targetUser.full_name} وإنهاء جلساته.`});
+      }
+
+      if ((m = path.match(/^\/super-admin\/tenants\/(\d+)\/users\/(\d+)\/status$/)) && method === 'PUT') {
+        const targetTenantId = Number(m[1]);
+        const targetUserId = Number(m[2]);
+        if (targetUserId === user.id) return json({error: 'لا يمكنك تعطيل حسابك الحالي.'}, 400);
+        const body = await readJsonBody(request);
+        const status = body.status === 'inactive' ? 'inactive' : 'active';
+        const targetUser = await db
+          .prepare('SELECT id, username FROM users WHERE id = ? AND tenant_id = ?')
+          .bind(targetUserId, targetTenantId)
+          .first<{id: number; username: string}>();
+        if (!targetUser) return json({error: 'المستخدم غير موجود ضمن هذه المؤسسة.'}, 404);
+
+        const stmts: D1PreparedStatement[] = [
+          db.prepare(`UPDATE users SET status = ?, updated_at = datetime('now') WHERE id = ?`).bind(status, targetUserId),
+        ];
+        if (status === 'inactive') {
+          stmts.push(db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(targetUserId));
+        }
+        await db.batch(stmts);
+        await writeAuditLog(db, {
+          tenantId: targetTenantId,
+          userId: user.id,
+          action: 'SUPER_ADMIN_TOGGLE_USER',
+          entityType: 'user',
+          entityId: targetUserId,
+          details: {status},
+          ipAddress: ip,
+        });
+        return json({success: true, message: status === 'active' ? 'تم تفعيل الحساب.' : 'تم تعطيل الحساب وإنهاء جلساته.'});
+      }
+
+      if ((m = path.match(/^\/super-admin\/tenants\/(\d+)\/subscription\/extend$/)) && method === 'POST') {
+        const targetTenantId = Number(m[1]);
+        const tenantRow = await db.prepare('SELECT id, name FROM tenants WHERE id = ?').bind(targetTenantId).first<{id: number; name: string}>();
+        if (!tenantRow) return json({error: 'المؤسسة غير موجودة.'}, 404);
+
+        const body = await readJsonBody(request);
+        const currentSub = await db
+          .prepare('SELECT * FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1')
+          .bind(targetTenantId)
+          .first<{
+            id: number;
+            status: string;
+            monthly_price: number;
+            currency: string;
+            current_period_end: string;
+          }>();
+
+        const defaultPrice = parsePositiveNumber(await getPlatformSetting(db, 'default_monthly_price', '300'), 300);
+        const currency = (await getPlatformSetting(db, 'currency', 'EGP')) || 'EGP';
+        const monthlyPrice =
+          body.monthly_price !== undefined && body.monthly_price !== ''
+            ? parsePositiveNumber(body.monthly_price, currentSub?.monthly_price ?? defaultPrice)
+            : (currentSub?.monthly_price ?? defaultPrice);
+
+        const explicitStatus = ['trial', 'active', 'expired', 'suspended'].includes(String(body.status))
+          ? (String(body.status) as 'trial' | 'active' | 'expired' | 'suspended')
+          : 'active';
+
+        const now = new Date();
+        const existingEndMs = parseSqliteDateMs(currentSub?.current_period_end);
+        const anchorDate = existingEndMs > now.getTime() ? new Date(existingEndMs) : now;
+
+        let newEndDate: Date;
+        if (typeof body.current_period_end === 'string' && body.current_period_end.trim()) {
+          const parsed = parseSqliteDateMs(body.current_period_end.trim());
+          if (!parsed) return json({error: 'تاريخ انتهاء الاشتراك غير صالح.'}, 400);
+          newEndDate = new Date(parsed);
+        } else if (body.extend_days !== undefined && Number(body.extend_days) !== 0) {
+          newEndDate = addDaysToDate(anchorDate, Number(body.extend_days));
+        } else {
+          const months = Math.max(1, Math.min(36, Math.floor(Number(body.extend_months) || 1)));
+          newEndDate = addMonthsToDate(anchorDate, months);
+        }
+
+        const newEndSql = toSqliteUtc(newEndDate);
+        const notes = cleanText(body.notes || 'تعديل/تمديد يدوي من صاحب المنصة', 300);
+        let subId = currentSub?.id || 0;
+
+        if (currentSub) {
+          await db
+            .prepare(
+              `UPDATE subscriptions
+               SET status = ?, monthly_price = ?, trial_ends_at = CASE WHEN ? = 'trial' THEN ? ELSE trial_ends_at END,
+                   current_period_end = ?, notes = ?, updated_at = datetime('now')
+               WHERE id = ?`
+            )
+            .bind(explicitStatus, monthlyPrice, explicitStatus, newEndSql, newEndSql, notes, currentSub.id)
+            .run();
+        } else {
+          const sIns = await db
+            .prepare(
+              `INSERT INTO subscriptions (tenant_id, plan_name, status, monthly_price, currency, current_period_start, current_period_end, notes)
+               VALUES (?, 'monthly', ?, ?, ?, datetime('now'), ?, ?)`
+            )
+            .bind(targetTenantId, explicitStatus, monthlyPrice, currency, newEndSql, notes)
+            .run();
+          subId = Number(sIns.meta.last_row_id);
+        }
+
+        if (explicitStatus === 'active' || explicitStatus === 'trial') {
+          await db.prepare(`UPDATE tenants SET status = 'active', updated_at = datetime('now') WHERE id = ?`).bind(targetTenantId).run();
+        }
+
+        await writeAuditLog(db, {
+          tenantId: targetTenantId,
+          userId: user.id,
+          action: 'SUPER_ADMIN_EXTEND_SUBSCRIPTION',
+          entityType: 'subscription',
+          entityId: subId,
+          details: {targetTenantId, status: explicitStatus, newEndSql, monthlyPrice, notes},
+          ipAddress: ip,
+        });
+
+        const updatedSub = await evaluateTenantSubscription(db, targetTenantId);
+        return json({success: true, subscription: updatedSub, message: 'تم تحديث وتمديد اشتراك المؤسسة بنجاح.'});
+      }
+
+      if (path === '/super-admin/subscriptions' && method === 'GET') {
+        const [tenantsRes, paymentsRes] = await Promise.all([
+          db.prepare('SELECT id, name, slug, phone, status FROM tenants ORDER BY id DESC').all<{
+            id: number;
+            name: string;
+            slug: string;
+            phone: string;
+            status: 'active' | 'suspended';
+          }>(),
+          db
+            .prepare(
+              `SELECT sp.*, t.name as tenant_name, t.slug as tenant_slug,
+                      u1.full_name as submitted_by_name, u2.full_name as reviewed_by_name
+               FROM subscription_payments sp
+               JOIN tenants t ON t.id = sp.tenant_id
+               LEFT JOIN users u1 ON u1.id = sp.submitted_by
+               LEFT JOIN users u2 ON u2.id = sp.reviewed_by
+               ORDER BY CASE WHEN sp.status = 'pending_review' THEN 0 ELSE 1 END, sp.created_at DESC
+               LIMIT 150`
+            )
+            .all(),
+        ]);
+
+        const subscriptions = await Promise.all(
+          tenantsRes.results.map(async (t) => ({
+            tenant: t,
+            subscription: await evaluateTenantSubscription(db, t.id),
+          }))
+        );
+        return json({subscriptions, payments: paymentsRes.results});
+      }
+
+      if (path === '/super-admin/payments' && method === 'POST') {
+        const body = await readJsonBody(request);
+        const targetTenantId = Number(body.tenant_id);
+        const periodMonths = Math.max(1, Math.min(36, Math.floor(Number(body.period_months) || 1)));
+        const amount = parsePositiveNumber(body.amount, 0);
+        const paymentMethod = cleanText(body.payment_method || 'cash', 60) || 'cash';
+        const paymentDate = isValidIsoDate(body.payment_date) ? body.payment_date : getTodayIsoDate();
+        const referenceNote = cleanText(body.reference_note, 300);
+
+        if (!targetTenantId || amount <= 0) {
+          return json({error: 'يرجى تحديد المؤسسة وإدخال مبلغ دفع صحيح.'}, 400);
+        }
+        const tenantRow = await db.prepare('SELECT id, name FROM tenants WHERE id = ?').bind(targetTenantId).first<{id: number; name: string}>();
+        if (!tenantRow) return json({error: 'المؤسسة غير موجودة.'}, 404);
+
+        const currentSub = await db
+          .prepare('SELECT * FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1')
+          .bind(targetTenantId)
+          .first<{id: number; monthly_price: number; currency: string; current_period_end: string}>();
+
+        const currency = currentSub?.currency || (await getPlatformSetting(db, 'currency', 'EGP')) || 'EGP';
+        const now = new Date();
+        const existingEndMs = parseSqliteDateMs(currentSub?.current_period_end);
+        const anchor = existingEndMs > now.getTime() ? new Date(existingEndMs) : now;
+        const newEndSql = toSqliteUtc(addMonthsToDate(anchor, periodMonths));
+
+        let subId = currentSub?.id || 0;
+        if (currentSub) {
+          await db
+            .prepare(
+              `UPDATE subscriptions SET status = 'active', current_period_end = ?, updated_at = datetime('now') WHERE id = ?`
+            )
+            .bind(newEndSql, currentSub.id)
+            .run();
+        } else {
+          const sIns = await db
+            .prepare(
+              `INSERT INTO subscriptions (tenant_id, plan_name, status, monthly_price, currency, current_period_start, current_period_end)
+               VALUES (?, 'monthly', 'active', ?, ?, datetime('now'), ?)`
+            )
+            .bind(targetTenantId, amount / periodMonths, currency, newEndSql)
+            .run();
+          subId = Number(sIns.meta.last_row_id);
+        }
+
+        const pIns = await db
+          .prepare(
+            `INSERT INTO subscription_payments (
+              tenant_id, subscription_id, amount, currency, payment_method, payment_date,
+              period_months, reference_note, status, submitted_by, reviewed_by, reviewed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, datetime('now'))`
+          )
+          .bind(targetTenantId, subId, amount, currency, paymentMethod, paymentDate, periodMonths, referenceNote, user.id, user.id)
+          .run();
+
+        await db.prepare(`UPDATE tenants SET status = 'active', updated_at = datetime('now') WHERE id = ?`).bind(targetTenantId).run();
+        await db
+          .prepare(
+            `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
+             VALUES (?, 'admin', 'تم تجديد اشتراك المؤسسة', ?, 'subscription_renewal', 'subscription', ?)`
+          )
+          .bind(targetTenantId, `تم تسجيل وتأكيد دفعة اشتراك بمبلغ ${amount} ${currency} وتمديد الاشتراك لمدة ${periodMonths} شهر.`, subId)
+          .run();
+
+        await writeAuditLog(db, {
+          tenantId: targetTenantId,
+          userId: user.id,
+          action: 'SUPER_ADMIN_RECORD_SUBSCRIPTION_PAYMENT',
+          entityType: 'subscription_payment',
+          entityId: pIns.meta.last_row_id,
+          details: {targetTenantId, amount, periodMonths, paymentMethod, newEndSql},
+          ipAddress: ip,
+        });
+
+        return json(
+          {
+            id: pIns.meta.last_row_id,
+            subscription: await evaluateTenantSubscription(db, targetTenantId),
+            message: `تم تسجيل الدفعة وتفعيل اشتراك "${tenantRow.name}" لمدة ${periodMonths} شهر بنجاح.`,
+          },
+          201
+        );
+      }
+
+      if ((m = path.match(/^\/super-admin\/payments\/(\d+)\/review$/)) && method === 'POST') {
+        const payId = Number(m[1]);
+        const body = await readJsonBody(request);
+        const action = body.action === 'reject' ? 'reject' : 'approve';
+        const rejectionReason = cleanText(body.rejection_reason, 300);
+
+        const payRow = await db
+          .prepare('SELECT * FROM subscription_payments WHERE id = ?')
+          .bind(payId)
+          .first<{
+            id: number;
+            tenant_id: number;
+            subscription_id: number | null;
+            amount: number;
+            currency: string;
+            period_months: number;
+            status: string;
+          }>();
+        if (!payRow) return json({error: 'طلب الدفع غير موجود.'}, 404);
+        if (payRow.status !== 'pending_review') {
+          return json({error: 'تمت مراجعة هذا الطلب مسبقاً.'}, 400);
+        }
+
+        if (action === 'reject') {
+          await db
+            .prepare(
+              `UPDATE subscription_payments
+               SET status = 'rejected', rejection_reason = ?, reviewed_by = ?, reviewed_at = datetime('now')
+               WHERE id = ?`
+            )
+            .bind(rejectionReason, user.id, payId)
+            .run();
+          await db
+            .prepare(
+              `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
+               VALUES (?, 'admin', 'تم رفض طلب تجديد الاشتراك', ?, 'subscription_renewal', 'subscription_payment', ?)`
+            )
+            .bind(
+              payRow.tenant_id,
+              rejectionReason ? `تم رفض طلب التجديد. السبب: ${rejectionReason}` : 'تم رفض طلب تجديد الاشتراك. يرجى مراجعة إدارة المنصة.',
+              payId
+            )
+            .run();
+          await writeAuditLog(db, {
+            tenantId: payRow.tenant_id,
+            userId: user.id,
+            action: 'SUPER_ADMIN_REJECT_PAYMENT',
+            entityType: 'subscription_payment',
+            entityId: payId,
+            details: {rejectionReason},
+            ipAddress: ip,
+          });
+          return json({success: true, message: 'تم رفض طلب الدفع.'});
+        }
+
+        // Approve and extend subscription without losing any tenant data
+        const currentSub = await db
+          .prepare('SELECT * FROM subscriptions WHERE tenant_id = ? ORDER BY id DESC LIMIT 1')
+          .bind(payRow.tenant_id)
+          .first<{id: number; current_period_end: string; monthly_price: number; currency: string}>();
+
+        const now = new Date();
+        const existingEndMs = parseSqliteDateMs(currentSub?.current_period_end);
+        const anchor = existingEndMs > now.getTime() ? new Date(existingEndMs) : now;
+        const newEndSql = toSqliteUtc(addMonthsToDate(anchor, payRow.period_months));
+
+        const stmts: D1PreparedStatement[] = [
+          db
+            .prepare(
+              `UPDATE subscription_payments
+               SET status = 'approved', reviewed_by = ?, reviewed_at = datetime('now')
+               WHERE id = ?`
+            )
+            .bind(user.id, payId),
+          db.prepare(`UPDATE tenants SET status = 'active', updated_at = datetime('now') WHERE id = ?`).bind(payRow.tenant_id),
+        ];
+
+        if (currentSub) {
+          stmts.push(
+            db
+              .prepare(
+                `UPDATE subscriptions SET status = 'active', current_period_end = ?, updated_at = datetime('now') WHERE id = ?`
+              )
+              .bind(newEndSql, currentSub.id)
+          );
+        } else {
+          stmts.push(
+            db
+              .prepare(
+                `INSERT INTO subscriptions (tenant_id, plan_name, status, monthly_price, currency, current_period_start, current_period_end)
+                 VALUES (?, 'monthly', 'active', ?, ?, datetime('now'), ?)`
+              )
+              .bind(payRow.tenant_id, payRow.amount / payRow.period_months, payRow.currency, newEndSql)
+          );
+        }
+        await db.batch(stmts);
+
+        await db
+          .prepare(
+            `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
+             VALUES (?, 'admin', 'تم تفعيل تجديد الاشتراك بنجاح', ?, 'subscription_renewal', 'subscription_payment', ?)`
+          )
+          .bind(
+            payRow.tenant_id,
+            `تم اعتماد دفعة الاشتراك بمبلغ ${payRow.amount} ${payRow.currency} وتمديد الاشتراك لمدة ${payRow.period_months} شهر.`,
+            payId
+          )
+          .run();
+
+        await writeAuditLog(db, {
+          tenantId: payRow.tenant_id,
+          userId: user.id,
+          action: 'SUPER_ADMIN_APPROVE_PAYMENT',
+          entityType: 'subscription_payment',
+          entityId: payId,
+          details: {amount: payRow.amount, periodMonths: payRow.period_months, newEndSql},
+          ipAddress: ip,
+        });
+
+        return json({
+          success: true,
+          subscription: await evaluateTenantSubscription(db, payRow.tenant_id),
+          message: 'تم اعتماد الدفع وتفعيل اشتراك المؤسسة بنجاح.',
+        });
+      }
+
+      return json({error: 'مسار إدارة المنصة غير موجود.'}, 404);
+    }
+
+    // =======================================================================
+    // NOTIFICATIONS (TENANT-SCOPED — ALLOWED EVEN ON EXPIRY FOR ALERTS)
+    // =======================================================================
+    if (path === '/notifications' && method === 'GET') {
+      const rows = await db
+        .prepare(
+          `SELECT * FROM notifications
+           WHERE tenant_id = ? AND (recipient_user_id = ? OR (recipient_user_id IS NULL AND recipient_role = ?))
+           ORDER BY created_at DESC LIMIT 30`
+        )
+        .bind(tenantId, user.id, user.role)
+        .all();
+      return json({notifications: rows.results});
+    }
+
+    if ((m = path.match(/^\/notifications\/(\d+)\/read$/)) && method === 'PATCH') {
+      await db
+        .prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND tenant_id = ?')
+        .bind(Number(m[1]), tenantId)
+        .run();
+      return json({success: true});
+    }
+
+    if (path === '/notifications/read-all' && method === 'POST') {
+      await db
+        .prepare(
+          `UPDATE notifications SET is_read = 1
+           WHERE tenant_id = ? AND (recipient_user_id = ? OR (recipient_user_id IS NULL AND recipient_role = ?))`
+        )
+        .bind(tenantId, user.id, user.role)
+        .run();
+      return json({success: true});
+    }
+
+    // =======================================================================
+    // SERVER-SIDE SUBSCRIPTION ENFORCEMENT GUARD
+    // Blocks operational access when tenant subscription is expired/suspended.
+    // Data is NEVER deleted; re-enables immediately upon renewal.
+    // =======================================================================
+    if (user.subscription?.is_blocked) {
+      return json(
+        {
+          error:
+            user.subscription.effective_status === 'suspended'
+              ? 'تم إيقاف حساب هذه المؤسسة مؤقتاً من إدارة المنصة. جميع بياناتكم محفوظة بأمان.'
+              : 'انتهت صلاحية اشتراك المؤسسة. جميع بياناتكم محفوظة بأمان — يرجى تجديد الاشتراك لاستئناف العمل.',
+          code: user.subscription.effective_status === 'suspended' ? 'TENANT_SUSPENDED' : 'SUBSCRIPTION_EXPIRED',
+          subscription: user.subscription,
+        },
+        402
+      );
+    }
+
+    // =======================================================================
+    // 3. DASHBOARD (TENANT-SCOPED)
     // =======================================================================
     if (path === '/dashboard' && method === 'GET') {
       if (!hasRole(user, ['admin', 'teacher', 'accountant', 'attendance_operator'])) {
@@ -980,18 +2272,18 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (user.role === 'teacher' && user.teacher_id != null) {
         const tid = user.teacher_id;
         const [tg, as_, ta, mc, tc, mb, ob, rp, rs, pm, fm, ss] = await Promise.all([
-          db.prepare(`SELECT COUNT(*) as c FROM groups WHERE teacher_id = ? AND status != 'archived'`).bind(tid).first<{c: number}>(),
-          db.prepare(`SELECT COUNT(DISTINCT sg.student_id) as c FROM student_groups sg JOIN groups g ON g.id = sg.group_id JOIN students s ON s.id = sg.student_id WHERE g.teacher_id = ? AND sg.status = 'active' AND s.status = 'approved'`).bind(tid).first<{c: number}>(),
-          db.prepare(`SELECT COUNT(*) as c FROM attendance a JOIN groups g ON g.id = a.group_id WHERE g.teacher_id = ? AND a.session_date = ?`).bind(tid, today).first<{c: number}>(),
-          db.prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE teacher_id = ? AND billing_month = ? AND is_reversed = 0`).bind(tid, currentMonth).first<{total: number}>(),
-          db.prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE teacher_id = ? AND is_reversed = 0`).bind(tid).first<{total: number}>(),
-          db.prepare(`SELECT COALESCE(SUM(mf.final_amount), 0) as total FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id WHERE g.teacher_id = ? AND mf.billing_month = ?`).bind(tid, currentMonth).first<{total: number}>(),
-          db.prepare(`SELECT COALESCE(SUM(mf.remaining_amount), 0) as total FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id WHERE g.teacher_id = ? AND mf.status IN ('unpaid', 'partial')`).bind(tid).first<{total: number}>(),
-          db.prepare(`SELECT p.id, p.transaction_number, p.amount, p.payment_method, p.payment_date, p.billing_month, p.is_reversed, s.full_name as student_name, s.student_code, g.name as group_name FROM payments p JOIN students s ON s.id = p.student_id JOIN groups g ON g.id = p.group_id WHERE p.teacher_id = ? ORDER BY p.created_at DESC LIMIT 6`).bind(tid).all(),
-          db.prepare(`SELECT DISTINCT s.id as student_id, s.student_code, s.full_name, s.phone, s.stage, s.grade, s.status, s.created_at, g.name as preferred_group_name FROM student_groups sg JOIN groups g ON g.id = sg.group_id JOIN students s ON s.id = sg.student_id WHERE g.teacher_id = ? AND sg.status = 'active' AND s.status != 'archived' ORDER BY s.created_at DESC LIMIT 6`).bind(tid).all(),
-          db.prepare(`SELECT billing_month, COUNT(*) as tx_count, COALESCE(SUM(amount), 0) as collected FROM payments WHERE teacher_id = ? AND is_reversed = 0 GROUP BY billing_month ORDER BY billing_month DESC LIMIT 6`).bind(tid).all<{billing_month: string; tx_count: number; collected: number}>(),
-          db.prepare(`SELECT mf.billing_month, COALESCE(SUM(mf.final_amount), 0) as billed, COALESCE(SUM(mf.remaining_amount), 0) as remaining FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id WHERE g.teacher_id = ? GROUP BY mf.billing_month ORDER BY mf.billing_month DESC LIMIT 6`).bind(tid).all<{billing_month: string; billed: number; remaining: number}>(),
-          db.prepare(`SELECT mf.status, COUNT(*) as count, COALESCE(SUM(mf.final_amount), 0) as total_billed, COALESCE(SUM(mf.paid_amount), 0) as total_paid, COALESCE(SUM(mf.remaining_amount), 0) as total_remaining FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id WHERE g.teacher_id = ? AND mf.billing_month = ? GROUP BY mf.status`).bind(tid, currentMonth).all(),
+          db.prepare(`SELECT COUNT(*) as c FROM groups WHERE tenant_id = ? AND teacher_id = ? AND status != 'archived'`).bind(tenantId, tid).first<{c: number}>(),
+          db.prepare(`SELECT COUNT(DISTINCT sg.student_id) as c FROM student_groups sg JOIN groups g ON g.id = sg.group_id AND g.tenant_id = ? JOIN students s ON s.id = sg.student_id AND s.tenant_id = ? WHERE sg.tenant_id = ? AND g.teacher_id = ? AND sg.status = 'active' AND s.status = 'approved'`).bind(tenantId, tenantId, tenantId, tid).first<{c: number}>(),
+          db.prepare(`SELECT COUNT(*) as c FROM attendance a JOIN groups g ON g.id = a.group_id AND g.tenant_id = ? WHERE a.tenant_id = ? AND g.teacher_id = ? AND a.session_date = ?`).bind(tenantId, tenantId, tid, today).first<{c: number}>(),
+          db.prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE tenant_id = ? AND teacher_id = ? AND billing_month = ? AND is_reversed = 0`).bind(tenantId, tid, currentMonth).first<{total: number}>(),
+          db.prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE tenant_id = ? AND teacher_id = ? AND is_reversed = 0`).bind(tenantId, tid).first<{total: number}>(),
+          db.prepare(`SELECT COALESCE(SUM(mf.final_amount), 0) as total FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id AND g.tenant_id = ? WHERE mf.tenant_id = ? AND g.teacher_id = ? AND mf.billing_month = ?`).bind(tenantId, tenantId, tid, currentMonth).first<{total: number}>(),
+          db.prepare(`SELECT COALESCE(SUM(mf.remaining_amount), 0) as total FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id AND g.tenant_id = ? WHERE mf.tenant_id = ? AND g.teacher_id = ? AND mf.status IN ('unpaid', 'partial')`).bind(tenantId, tenantId, tid).first<{total: number}>(),
+          db.prepare(`SELECT p.id, p.transaction_number, p.amount, p.payment_method, p.payment_date, p.billing_month, p.is_reversed, s.full_name as student_name, s.student_code, g.name as group_name FROM payments p JOIN students s ON s.id = p.student_id AND s.tenant_id = ? JOIN groups g ON g.id = p.group_id AND g.tenant_id = ? WHERE p.tenant_id = ? AND p.teacher_id = ? ORDER BY p.created_at DESC LIMIT 6`).bind(tenantId, tenantId, tenantId, tid).all(),
+          db.prepare(`SELECT DISTINCT s.id as student_id, s.student_code, s.full_name, s.phone, s.stage, s.grade, s.status, s.created_at, g.name as preferred_group_name FROM student_groups sg JOIN groups g ON g.id = sg.group_id AND g.tenant_id = ? JOIN students s ON s.id = sg.student_id AND s.tenant_id = ? WHERE sg.tenant_id = ? AND g.teacher_id = ? AND sg.status = 'active' AND s.status != 'archived' ORDER BY s.created_at DESC LIMIT 6`).bind(tenantId, tenantId, tenantId, tid).all(),
+          db.prepare(`SELECT billing_month, COUNT(*) as tx_count, COALESCE(SUM(amount), 0) as collected FROM payments WHERE tenant_id = ? AND teacher_id = ? AND is_reversed = 0 GROUP BY billing_month ORDER BY billing_month DESC LIMIT 6`).bind(tenantId, tid).all<{billing_month: string; tx_count: number; collected: number}>(),
+          db.prepare(`SELECT mf.billing_month, COALESCE(SUM(mf.final_amount), 0) as billed, COALESCE(SUM(mf.remaining_amount), 0) as remaining FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id AND g.tenant_id = ? WHERE mf.tenant_id = ? AND g.teacher_id = ? GROUP BY mf.billing_month ORDER BY mf.billing_month DESC LIMIT 6`).bind(tenantId, tenantId, tid).all<{billing_month: string; billed: number; remaining: number}>(),
+          db.prepare(`SELECT mf.status, COUNT(*) as count, COALESCE(SUM(mf.final_amount), 0) as total_billed, COALESCE(SUM(mf.paid_amount), 0) as total_paid, COALESCE(SUM(mf.remaining_amount), 0) as total_remaining FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id AND g.tenant_id = ? WHERE mf.tenant_id = ? AND g.teacher_id = ? AND mf.billing_month = ? GROUP BY mf.status`).bind(tenantId, tenantId, tid, currentMonth).all(),
         ]);
 
         const trendMap = new Map<string, {billing_month: string; collected: number; billed: number; remaining: number; tx_count: number}>();
@@ -1032,22 +2324,22 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
 
       const [ts, pr, as_, tt, tg, ta, mc, tc, mb, ob, rr, rs, rp, pm, fm, ss] = await Promise.all([
-        db.prepare(`SELECT COUNT(*) as c FROM students WHERE status != 'archived'`).first<{c: number}>(),
-        db.prepare(`SELECT COUNT(*) as c FROM student_registration_requests WHERE status = 'pending'`).first<{c: number}>(),
-        db.prepare(`SELECT COUNT(*) as c FROM students WHERE status = 'approved'`).first<{c: number}>(),
-        db.prepare(`SELECT COUNT(*) as c FROM teachers WHERE status = 'active'`).first<{c: number}>(),
-        db.prepare(`SELECT COUNT(*) as c FROM groups WHERE status = 'active'`).first<{c: number}>(),
-        db.prepare(`SELECT COUNT(*) as c FROM attendance WHERE session_date = ?`).bind(today).first<{c: number}>(),
-        db.prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE billing_month = ? AND is_reversed = 0`).bind(currentMonth).first<{total: number}>(),
-        db.prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE is_reversed = 0`).first<{total: number}>(),
-        db.prepare(`SELECT COALESCE(SUM(final_amount), 0) as total FROM monthly_fees WHERE billing_month = ?`).bind(currentMonth).first<{total: number}>(),
-        db.prepare(`SELECT COALESCE(SUM(remaining_amount), 0) as total FROM monthly_fees WHERE status IN ('unpaid', 'partial')`).first<{total: number}>(),
-        db.prepare(`SELECT r.id as request_id, r.status, r.created_at, s.id as student_id, s.student_code, s.full_name, s.phone, s.stage, s.grade, t.full_name as preferred_teacher_name, g.name as preferred_group_name FROM student_registration_requests r JOIN students s ON s.id = r.student_id LEFT JOIN teachers t ON t.id = r.preferred_teacher_id LEFT JOIN groups g ON g.id = r.preferred_group_id ORDER BY r.created_at DESC LIMIT 6`).all(),
-        db.prepare(`SELECT s.id as student_id, s.student_code, s.full_name, s.phone, s.stage, s.grade, s.status, s.created_at, (SELECT g.name FROM student_groups sg JOIN groups g ON g.id = sg.group_id WHERE sg.student_id = s.id AND sg.status = 'active' LIMIT 1) as preferred_group_name FROM students s WHERE s.status != 'archived' ORDER BY s.created_at DESC LIMIT 6`).all(),
-        db.prepare(`SELECT p.id, p.transaction_number, p.amount, p.payment_method, p.payment_date, p.billing_month, p.is_reversed, s.full_name as student_name, s.student_code, g.name as group_name, t.full_name as teacher_name FROM payments p JOIN students s ON s.id = p.student_id JOIN groups g ON g.id = p.group_id JOIN teachers t ON t.id = p.teacher_id ORDER BY p.created_at DESC LIMIT 6`).all(),
-        db.prepare(`SELECT billing_month, COUNT(*) as tx_count, COALESCE(SUM(amount), 0) as collected FROM payments WHERE is_reversed = 0 GROUP BY billing_month ORDER BY billing_month DESC LIMIT 6`).all<{billing_month: string; tx_count: number; collected: number}>(),
-        db.prepare(`SELECT billing_month, COALESCE(SUM(final_amount), 0) as billed, COALESCE(SUM(remaining_amount), 0) as remaining FROM monthly_fees GROUP BY billing_month ORDER BY billing_month DESC LIMIT 6`).all<{billing_month: string; billed: number; remaining: number}>(),
-        db.prepare(`SELECT status, COUNT(*) as count, COALESCE(SUM(final_amount), 0) as total_billed, COALESCE(SUM(paid_amount), 0) as total_paid, COALESCE(SUM(remaining_amount), 0) as total_remaining FROM monthly_fees WHERE billing_month = ? GROUP BY status`).bind(currentMonth).all(),
+        db.prepare(`SELECT COUNT(*) as c FROM students WHERE tenant_id = ? AND status != 'archived'`).bind(tenantId).first<{c: number}>(),
+        db.prepare(`SELECT COUNT(*) as c FROM student_registration_requests WHERE tenant_id = ? AND status = 'pending'`).bind(tenantId).first<{c: number}>(),
+        db.prepare(`SELECT COUNT(*) as c FROM students WHERE tenant_id = ? AND status = 'approved'`).bind(tenantId).first<{c: number}>(),
+        db.prepare(`SELECT COUNT(*) as c FROM teachers WHERE tenant_id = ? AND status = 'active'`).bind(tenantId).first<{c: number}>(),
+        db.prepare(`SELECT COUNT(*) as c FROM groups WHERE tenant_id = ? AND status = 'active'`).bind(tenantId).first<{c: number}>(),
+        db.prepare(`SELECT COUNT(*) as c FROM attendance WHERE tenant_id = ? AND session_date = ?`).bind(tenantId, today).first<{c: number}>(),
+        db.prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE tenant_id = ? AND billing_month = ? AND is_reversed = 0`).bind(tenantId, currentMonth).first<{total: number}>(),
+        db.prepare(`SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE tenant_id = ? AND is_reversed = 0`).bind(tenantId).first<{total: number}>(),
+        db.prepare(`SELECT COALESCE(SUM(final_amount), 0) as total FROM monthly_fees WHERE tenant_id = ? AND billing_month = ?`).bind(tenantId, currentMonth).first<{total: number}>(),
+        db.prepare(`SELECT COALESCE(SUM(remaining_amount), 0) as total FROM monthly_fees WHERE tenant_id = ? AND status IN ('unpaid', 'partial')`).bind(tenantId).first<{total: number}>(),
+        db.prepare(`SELECT r.id as request_id, r.status, r.created_at, s.id as student_id, s.student_code, s.full_name, s.phone, s.stage, s.grade, t.full_name as preferred_teacher_name, g.name as preferred_group_name FROM student_registration_requests r JOIN students s ON s.id = r.student_id AND s.tenant_id = ? LEFT JOIN teachers t ON t.id = r.preferred_teacher_id AND t.tenant_id = ? LEFT JOIN groups g ON g.id = r.preferred_group_id AND g.tenant_id = ? WHERE r.tenant_id = ? ORDER BY r.created_at DESC LIMIT 6`).bind(tenantId, tenantId, tenantId, tenantId).all(),
+        db.prepare(`SELECT s.id as student_id, s.student_code, s.full_name, s.phone, s.stage, s.grade, s.status, s.created_at, (SELECT g.name FROM student_groups sg JOIN groups g ON g.id = sg.group_id AND g.tenant_id = s.tenant_id WHERE sg.student_id = s.id AND sg.tenant_id = s.tenant_id AND sg.status = 'active' LIMIT 1) as preferred_group_name FROM students s WHERE s.tenant_id = ? AND s.status != 'archived' ORDER BY s.created_at DESC LIMIT 6`).bind(tenantId).all(),
+        db.prepare(`SELECT p.id, p.transaction_number, p.amount, p.payment_method, p.payment_date, p.billing_month, p.is_reversed, s.full_name as student_name, s.student_code, g.name as group_name, t.full_name as teacher_name FROM payments p JOIN students s ON s.id = p.student_id AND s.tenant_id = ? JOIN groups g ON g.id = p.group_id AND g.tenant_id = ? JOIN teachers t ON t.id = p.teacher_id AND t.tenant_id = ? WHERE p.tenant_id = ? ORDER BY p.created_at DESC LIMIT 6`).bind(tenantId, tenantId, tenantId, tenantId).all(),
+        db.prepare(`SELECT billing_month, COUNT(*) as tx_count, COALESCE(SUM(amount), 0) as collected FROM payments WHERE tenant_id = ? AND is_reversed = 0 GROUP BY billing_month ORDER BY billing_month DESC LIMIT 6`).bind(tenantId).all<{billing_month: string; tx_count: number; collected: number}>(),
+        db.prepare(`SELECT billing_month, COALESCE(SUM(final_amount), 0) as billed, COALESCE(SUM(remaining_amount), 0) as remaining FROM monthly_fees WHERE tenant_id = ? GROUP BY billing_month ORDER BY billing_month DESC LIMIT 6`).bind(tenantId).all<{billing_month: string; billed: number; remaining: number}>(),
+        db.prepare(`SELECT status, COUNT(*) as count, COALESCE(SUM(final_amount), 0) as total_billed, COALESCE(SUM(paid_amount), 0) as total_paid, COALESCE(SUM(remaining_amount), 0) as total_remaining FROM monthly_fees WHERE tenant_id = ? AND billing_month = ? GROUP BY status`).bind(tenantId, currentMonth).all(),
       ]);
 
       const trendMap = new Map<string, {billing_month: string; collected: number; billed: number; remaining: number; tx_count: number}>();
@@ -1087,38 +2379,16 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       });
     }
 
-    if (path === '/notifications' && method === 'GET') {
-      const rows = await db
-        .prepare(`SELECT * FROM notifications WHERE recipient_user_id = ? OR (recipient_user_id IS NULL AND recipient_role = ?) ORDER BY created_at DESC LIMIT 30`)
-        .bind(user.id, user.role)
-        .all();
-      return json({notifications: rows.results});
-    }
-
-    let m: RegExpMatchArray | null;
-    if ((m = path.match(/^\/notifications\/(\d+)\/read$/)) && method === 'PATCH') {
-      await db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ?').bind(Number(m[1])).run();
-      return json({success: true});
-    }
-
-    if (path === '/notifications/read-all' && method === 'POST') {
-      await db
-        .prepare(`UPDATE notifications SET is_read = 1 WHERE recipient_user_id = ? OR (recipient_user_id IS NULL AND recipient_role = ?)`)
-        .bind(user.id, user.role)
-        .run();
-      return json({success: true});
-    }
-
     // =======================================================================
-    // 4. REGISTRATIONS
+    // 4. REGISTRATIONS (TENANT-SCOPED)
     // =======================================================================
     if (path === '/registrations' && method === 'GET') {
       if (!hasRole(user, ['admin'])) return json({error: 'غير مصرح.'}, 403);
       const status = url.searchParams.get('status') || 'all';
-      const params: unknown[] = [];
-      let where = '';
+      const params: unknown[] = [tenantId, tenantId, tenantId, tenantId];
+      let where = 'WHERE r.tenant_id = ?';
       if (status !== 'all' && ['pending', 'approved', 'rejected'].includes(status)) {
-        where = 'WHERE r.status = ?';
+        where += ' AND r.status = ?';
         params.push(status);
       }
       const rows = await db
@@ -1130,9 +2400,9 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
                   t.full_name as preferred_teacher_name, g.name as preferred_group_name,
                   u.full_name as reviewed_by_name
            FROM student_registration_requests r
-           JOIN students s ON s.id = r.student_id
-           LEFT JOIN teachers t ON t.id = r.preferred_teacher_id
-           LEFT JOIN groups g ON g.id = r.preferred_group_id
+           JOIN students s ON s.id = r.student_id AND s.tenant_id = ?
+           LEFT JOIN teachers t ON t.id = r.preferred_teacher_id AND t.tenant_id = ?
+           LEFT JOIN groups g ON g.id = r.preferred_group_id AND g.tenant_id = ?
            LEFT JOIN users u ON u.id = r.reviewed_by
            ${where}
            ORDER BY CASE WHEN r.status = 'pending' THEN 0 ELSE 1 END, r.created_at DESC`
@@ -1153,38 +2423,41 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const reviewNotes = cleanText(body.review_notes, 300);
 
       const regRow = await db
-        .prepare('SELECT * FROM student_registration_requests WHERE id = ?')
-        .bind(reqId)
+        .prepare('SELECT * FROM student_registration_requests WHERE id = ? AND tenant_id = ?')
+        .bind(reqId, tenantId)
         .first<{id: number; student_id: number; preferred_group_id: number | null; status: string}>();
       if (!regRow) return json({error: 'طلب التسجيل غير موجود.'}, 404);
       if (regRow.status === 'approved') return json({error: 'تمت الموافقة على هذا الطلب مسبقاً.'}, 400);
 
       const targetGroups = groupIds.length > 0 ? groupIds : regRow.preferred_group_id ? [regRow.preferred_group_id] : [];
       const currentMonth = getCurrentBillingMonth();
-      const defaultFee = parsePositiveNumber(await getSetting(db, 'default_monthly_fee', '300'), 300);
+      const defaultFee = parsePositiveNumber(await getSetting(db, 'default_monthly_fee', '300', tenantId), 300);
 
       const stmts: D1PreparedStatement[] = [
         db
-          .prepare(`UPDATE student_registration_requests SET status = 'approved', review_notes = ?, reviewed_by = ?, reviewed_at = datetime('now') WHERE id = ?`)
-          .bind(reviewNotes, user.id, reqId),
+          .prepare(`UPDATE student_registration_requests SET status = 'approved', review_notes = ?, reviewed_by = ?, reviewed_at = datetime('now') WHERE id = ? AND tenant_id = ?`)
+          .bind(reviewNotes, user.id, reqId, tenantId),
         db
-          .prepare(`UPDATE students SET status = 'approved', approved_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`)
-          .bind(regRow.student_id),
+          .prepare(`UPDATE students SET status = 'approved', approved_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND tenant_id = ?`)
+          .bind(regRow.student_id, tenantId),
         db
-          .prepare(`UPDATE users SET status = 'active', updated_at = datetime('now') WHERE student_id = ? AND role = 'student'`)
-          .bind(regRow.student_id),
+          .prepare(`UPDATE users SET status = 'active', updated_at = datetime('now') WHERE student_id = ? AND tenant_id = ? AND role = 'student'`)
+          .bind(regRow.student_id, tenantId),
         db
-          .prepare(`UPDATE notifications SET is_read = 1 WHERE related_entity = 'student' AND related_id = ?`)
-          .bind(regRow.student_id),
+          .prepare(`UPDATE notifications SET is_read = 1 WHERE tenant_id = ? AND related_entity = 'student' AND related_id = ?`)
+          .bind(tenantId, regRow.student_id),
       ];
 
       for (const gid of targetGroups) {
-        const groupRow = await db.prepare('SELECT id, monthly_fee FROM groups WHERE id = ?').bind(gid).first<{id: number; monthly_fee: number}>();
+        const groupRow = await db
+          .prepare('SELECT id, monthly_fee FROM groups WHERE id = ? AND tenant_id = ?')
+          .bind(gid, tenantId)
+          .first<{id: number; monthly_fee: number}>();
         if (!groupRow) continue;
         stmts.push(
           db
-            .prepare(`INSERT INTO student_groups (student_id, group_id, status) VALUES (?, ?, 'active') ON CONFLICT(student_id, group_id) DO UPDATE SET status = 'active'`)
-            .bind(regRow.student_id, gid)
+            .prepare(`INSERT INTO student_groups (tenant_id, student_id, group_id, status) VALUES (?, ?, ?, 'active') ON CONFLICT(student_id, group_id) DO UPDATE SET status = 'active'`)
+            .bind(tenantId, regRow.student_id, gid)
         );
         if (generateCurrentFee) {
           const baseAmount = groupRow.monthly_fee ?? defaultFee;
@@ -1192,15 +2465,16 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           stmts.push(
             db
               .prepare(
-                `INSERT OR IGNORE INTO monthly_fees (student_id, group_id, billing_month, base_amount, discount_amount, final_amount, paid_amount, remaining_amount, is_exempt, status)
-                 VALUES (?, ?, ?, ?, 0, ?, 0, ?, 0, ?)`
+                `INSERT OR IGNORE INTO monthly_fees (tenant_id, student_id, group_id, billing_month, base_amount, discount_amount, final_amount, paid_amount, remaining_amount, is_exempt, status)
+                 VALUES (?, ?, ?, ?, ?, 0, ?, 0, ?, 0, ?)`
               )
-              .bind(regRow.student_id, gid, currentMonth, baseAmount, calc.final_amount, calc.remaining_amount, calc.status)
+              .bind(tenantId, regRow.student_id, gid, currentMonth, baseAmount, calc.final_amount, calc.remaining_amount, calc.status)
           );
         }
       }
       await db.batch(stmts);
       await writeAuditLog(db, {
+        tenantId,
         userId: user.id,
         action: 'APPROVE_REGISTRATION',
         entityType: 'student',
@@ -1217,20 +2491,21 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const body = await readJsonBody(request);
       const reviewNotes = cleanText(body.review_notes, 300);
       const regRow = await db
-        .prepare('SELECT * FROM student_registration_requests WHERE id = ?')
-        .bind(reqId)
+        .prepare('SELECT * FROM student_registration_requests WHERE id = ? AND tenant_id = ?')
+        .bind(reqId, tenantId)
         .first<{id: number; student_id: number; status: string}>();
       if (!regRow) return json({error: 'طلب التسجيل غير موجود.'}, 404);
 
       await db.batch([
         db
-          .prepare(`UPDATE student_registration_requests SET status = 'rejected', review_notes = ?, reviewed_by = ?, reviewed_at = datetime('now') WHERE id = ?`)
-          .bind(reviewNotes, user.id, reqId),
-        db.prepare(`UPDATE students SET status = 'rejected', updated_at = datetime('now') WHERE id = ?`).bind(regRow.student_id),
-        db.prepare(`UPDATE users SET status = 'inactive', updated_at = datetime('now') WHERE student_id = ? AND role = 'student'`).bind(regRow.student_id),
-        db.prepare(`UPDATE notifications SET is_read = 1 WHERE related_entity = 'student' AND related_id = ?`).bind(regRow.student_id),
+          .prepare(`UPDATE student_registration_requests SET status = 'rejected', review_notes = ?, reviewed_by = ?, reviewed_at = datetime('now') WHERE id = ? AND tenant_id = ?`)
+          .bind(reviewNotes, user.id, reqId, tenantId),
+        db.prepare(`UPDATE students SET status = 'rejected', updated_at = datetime('now') WHERE id = ? AND tenant_id = ?`).bind(regRow.student_id, tenantId),
+        db.prepare(`UPDATE users SET status = 'inactive', updated_at = datetime('now') WHERE student_id = ? AND tenant_id = ? AND role = 'student'`).bind(regRow.student_id, tenantId),
+        db.prepare(`UPDATE notifications SET is_read = 1 WHERE tenant_id = ? AND related_entity = 'student' AND related_id = ?`).bind(tenantId, regRow.student_id),
       ]);
       await writeAuditLog(db, {
+        tenantId,
         userId: user.id,
         action: 'REJECT_REGISTRATION',
         entityType: 'student',
@@ -1242,12 +2517,12 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     }
 
     // =======================================================================
-    // 5. STUDENT PORTAL & STUDENTS MANAGEMENT
+    // 5. STUDENT PORTAL & STUDENTS MANAGEMENT (TENANT-SCOPED)
     // =======================================================================
     if (path === '/student/me' && method === 'GET') {
       if (!hasRole(user, ['student'])) return json({error: 'غير مصرح.'}, 403);
       if (!user.student_id) return json({error: 'ملف الطالب غير مرتبط بهذا الحساب.'}, 404);
-      const detail = await getStudentFullDetails(db, user.student_id);
+      const detail = await getStudentFullDetails(db, user.student_id, tenantId);
       if (!detail) return json({error: 'بيانات الطالب غير موجودة.'}, 404);
       return json(detail);
     }
@@ -1260,8 +2535,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const status = url.searchParams.get('status') || 'all';
       const groupId = url.searchParams.get('group_id') ? Number(url.searchParams.get('group_id')) : null;
 
-      const conditions: string[] = [];
-      const params: unknown[] = [];
+      const conditions: string[] = ['s.tenant_id = ?'];
+      const params: unknown[] = [tenantId];
 
       if (status !== 'all' && ['pending', 'approved', 'rejected', 'archived'].includes(status)) {
         conditions.push('s.status = ?');
@@ -1275,23 +2550,23 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         params.push(`%${search}%`, `%${search.toUpperCase()}%`, `%${normalized || search}%`, `%${normalized || search}%`);
       }
       if (groupId) {
-        conditions.push(`EXISTS (SELECT 1 FROM student_groups sg WHERE sg.student_id = s.id AND sg.group_id = ? AND sg.status = 'active')`);
+        conditions.push(`EXISTS (SELECT 1 FROM student_groups sg WHERE sg.student_id = s.id AND sg.tenant_id = s.tenant_id AND sg.group_id = ? AND sg.status = 'active')`);
         params.push(groupId);
       }
       if (user.role === 'teacher' && user.teacher_id != null) {
-        conditions.push(`EXISTS (SELECT 1 FROM student_groups sg JOIN groups g ON g.id = sg.group_id WHERE sg.student_id = s.id AND g.teacher_id = ? AND sg.status = 'active')`);
+        conditions.push(`EXISTS (SELECT 1 FROM student_groups sg JOIN groups g ON g.id = sg.group_id AND g.tenant_id = s.tenant_id WHERE sg.student_id = s.id AND sg.tenant_id = s.tenant_id AND g.teacher_id = ? AND sg.status = 'active')`);
         params.push(user.teacher_id);
       }
 
-      const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+      const whereSql = `WHERE ${conditions.join(' AND ')}`;
       const [studentsRes, allLinksRes] = await Promise.all([
         db
           .prepare(
             `SELECT s.id, s.student_code, s.qr_token, s.full_name, s.phone, s.parent_phone,
                     s.stage, s.grade, s.school_name, s.address, s.photo_data, s.status,
                     s.custom_monthly_fee, s.notes, s.created_at, s.approved_at,
-                    (SELECT COALESCE(SUM(mf.remaining_amount), 0) FROM monthly_fees mf WHERE mf.student_id = s.id AND mf.status IN ('unpaid', 'partial')) as outstanding_balance,
-                    (SELECT COALESCE(SUM(p.amount), 0) FROM payments p WHERE p.student_id = s.id AND p.is_reversed = 0) as total_paid
+                    (SELECT COALESCE(SUM(mf.remaining_amount), 0) FROM monthly_fees mf WHERE mf.student_id = s.id AND mf.tenant_id = s.tenant_id AND mf.status IN ('unpaid', 'partial')) as outstanding_balance,
+                    (SELECT COALESCE(SUM(p.amount), 0) FROM payments p WHERE p.student_id = s.id AND p.tenant_id = s.tenant_id AND p.is_reversed = 0) as total_paid
              FROM students s ${whereSql} ORDER BY s.id DESC`
           )
           .bind(...params)
@@ -1301,10 +2576,11 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
             `SELECT sg.student_id, sg.group_id, sg.custom_monthly_fee, g.name as group_name, g.monthly_fee,
                     t.id as teacher_id, t.full_name as teacher_name
              FROM student_groups sg
-             JOIN groups g ON g.id = sg.group_id
-             JOIN teachers t ON t.id = g.teacher_id
-             WHERE sg.status = 'active'`
+             JOIN groups g ON g.id = sg.group_id AND g.tenant_id = ?
+             JOIN teachers t ON t.id = g.teacher_id AND t.tenant_id = ?
+             WHERE sg.tenant_id = ? AND sg.status = 'active'`
           )
+          .bind(tenantId, tenantId, tenantId)
           .all<Record<string, unknown>>(),
       ]);
 
@@ -1356,11 +2632,24 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         return json({error: e instanceof Error ? e.message : 'صورة غير صالحة.'}, 400);
       }
 
-      const dup = await db.prepare('SELECT student_code FROM students WHERE phone = ?').bind(phone).first<{student_code: string}>();
-      if (dup) return json({error: `رقم الهاتف مسجل بالفعل للطالب ${dup.student_code}.`}, 409);
+      const dup = await db
+        .prepare('SELECT student_code, tenant_id FROM students WHERE phone = ?')
+        .bind(phone)
+        .first<{student_code: string; tenant_id: number}>();
+      if (dup) {
+        return json(
+          {
+            error:
+              dup.tenant_id === tenantId
+                ? `رقم الهاتف مسجل بالفعل للطالب ${dup.student_code}.`
+                : 'رقم الهاتف مسجل مسبقاً في المنصة. يرجى استخدام رقم مختلف.',
+          },
+          409
+        );
+      }
 
       const currentMonth = getCurrentBillingMonth();
-      const defaultFee = parsePositiveNumber(await getSetting(db, 'default_monthly_fee', '300'), 300);
+      const defaultFee = parsePositiveNumber(await getSetting(db, 'default_monthly_fee', '300', tenantId), 300);
       const studentCode = await nextD1Code(db, 'student');
       const qrToken = generateQrToken();
       const passHash = await hashPasswordWeb(password);
@@ -1368,37 +2657,45 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const ins = await db
         .prepare(
           `INSERT INTO students (
-            student_code, qr_token, full_name, phone, parent_phone,
+            tenant_id, student_code, qr_token, full_name, phone, parent_phone,
             stage, grade, school_name, address, photo_data,
             status, custom_monthly_fee, consent_accepted, notes, approved_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, 1, ?, datetime('now'))`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, 1, ?, datetime('now'))`
         )
-        .bind(studentCode, qrToken, fullName, phone, parentPhone, stage, grade, schoolName, address, photoData, customFee, notes)
+        .bind(tenantId, studentCode, qrToken, fullName, phone, parentPhone, stage, grade, schoolName, address, photoData, customFee, notes)
         .run();
       const studentId = ins.meta.last_row_id;
 
       const stmts: D1PreparedStatement[] = [
         db
-          .prepare(`INSERT INTO users (username, full_name, phone, password_hash, role, student_id, status) VALUES (?, ?, ?, ?, 'student', ?, 'active')`)
-          .bind(studentCode, fullName, phone, passHash, studentId),
+          .prepare(`INSERT INTO users (tenant_id, username, full_name, phone, password_hash, role, student_id, status) VALUES (?, ?, ?, ?, ?, 'student', ?, 'active')`)
+          .bind(tenantId, studentCode, fullName, phone, passHash, studentId),
       ];
       for (const gid of groupIds) {
-        const groupRow = await db.prepare('SELECT id, monthly_fee FROM groups WHERE id = ?').bind(gid).first<{id: number; monthly_fee: number}>();
+        const groupRow = await db
+          .prepare('SELECT id, monthly_fee FROM groups WHERE id = ? AND tenant_id = ?')
+          .bind(gid, tenantId)
+          .first<{id: number; monthly_fee: number}>();
         if (!groupRow) continue;
-        stmts.push(db.prepare(`INSERT OR IGNORE INTO student_groups (student_id, group_id, status) VALUES (?, ?, 'active')`).bind(studentId, gid));
+        stmts.push(
+          db
+            .prepare(`INSERT OR IGNORE INTO student_groups (tenant_id, student_id, group_id, status) VALUES (?, ?, ?, 'active')`)
+            .bind(tenantId, studentId, gid)
+        );
         const baseAmount = customFee ?? groupRow.monthly_fee ?? defaultFee;
         const calc = recalculateMonthlyFeeStatus(baseAmount, 0, 0, 0);
         stmts.push(
           db
             .prepare(
-              `INSERT OR IGNORE INTO monthly_fees (student_id, group_id, billing_month, base_amount, discount_amount, final_amount, paid_amount, remaining_amount, is_exempt, status)
-               VALUES (?, ?, ?, ?, 0, ?, 0, ?, 0, ?)`
+              `INSERT OR IGNORE INTO monthly_fees (tenant_id, student_id, group_id, billing_month, base_amount, discount_amount, final_amount, paid_amount, remaining_amount, is_exempt, status)
+               VALUES (?, ?, ?, ?, ?, 0, ?, 0, ?, 0, ?)`
             )
-            .bind(studentId, gid, currentMonth, baseAmount, calc.final_amount, calc.remaining_amount, calc.status)
+            .bind(tenantId, studentId, gid, currentMonth, baseAmount, calc.final_amount, calc.remaining_amount, calc.status)
         );
       }
       await db.batch(stmts);
       await writeAuditLog(db, {
+        tenantId,
         userId: user.id,
         action: 'CREATE_STUDENT_MANUAL',
         entityType: 'student',
@@ -1420,7 +2717,10 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (rows.length === 0) return json({error: 'لا توجد بيانات طلاب للاستيراد.'}, 400);
       if (rows.length > 500) return json({error: 'الحد الأقصى للاستيراد في الدفعة الواحدة هو 500 طالب.'}, 400);
 
-      const allGroupsRes = await db.prepare(`SELECT id, name FROM groups WHERE status = 'active'`).all<{id: number; name: string}>();
+      const allGroupsRes = await db
+        .prepare(`SELECT id, name FROM groups WHERE tenant_id = ? AND status = 'active'`)
+        .bind(tenantId)
+        .all<{id: number; name: string}>();
       const groupNameMap = new Map(allGroupsRes.results.map((g) => [g.name.trim().toLowerCase(), g.id]));
       let imported = 0;
       const errors: Array<{row: number; reason: string}> = [];
@@ -1457,22 +2757,26 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         const passHash = await hashPasswordWeb(phone);
         const ins = await db
           .prepare(
-            `INSERT INTO students (student_code, qr_token, full_name, phone, parent_phone, stage, grade, school_name, address, status, consent_accepted, approved_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', 1, datetime('now'))`
+            `INSERT INTO students (tenant_id, student_code, qr_token, full_name, phone, parent_phone, stage, grade, school_name, address, status, consent_accepted, approved_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', 1, datetime('now'))`
           )
-          .bind(studentCode, qrToken, fullName, phone, safeParent, stage, grade, schoolName, address)
+          .bind(tenantId, studentCode, qrToken, fullName, phone, safeParent, stage, grade, schoolName, address)
           .run();
         const studentId = ins.meta.last_row_id;
 
         const batchStmts: D1PreparedStatement[] = [
           db
-            .prepare(`INSERT INTO users (username, full_name, phone, password_hash, role, student_id, status) VALUES (?, ?, ?, ?, 'student', ?, 'active')`)
-            .bind(studentCode, fullName, phone, passHash, studentId),
+            .prepare(`INSERT INTO users (tenant_id, username, full_name, phone, password_hash, role, student_id, status) VALUES (?, ?, ?, ?, ?, 'student', ?, 'active')`)
+            .bind(tenantId, studentCode, fullName, phone, passHash, studentId),
         ];
         if (groupName) {
           const matchedGid = groupNameMap.get(groupName.toLowerCase());
           if (matchedGid) {
-            batchStmts.push(db.prepare(`INSERT OR IGNORE INTO student_groups (student_id, group_id, status) VALUES (?, ?, 'active')`).bind(studentId, matchedGid));
+            batchStmts.push(
+              db
+                .prepare(`INSERT OR IGNORE INTO student_groups (tenant_id, student_id, group_id, status) VALUES (?, ?, ?, 'active')`)
+                .bind(tenantId, studentId, matchedGid)
+            );
           }
         }
         await db.batch(batchStmts);
@@ -1480,6 +2784,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
 
       await writeAuditLog(db, {
+        tenantId,
         userId: user.id,
         action: 'IMPORT_STUDENTS_EXCEL',
         entityType: 'student',
@@ -1496,12 +2801,12 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
       if (user.role === 'teacher' && user.teacher_id != null) {
         const assigned = await db
-          .prepare(`SELECT 1 FROM student_groups sg JOIN groups g ON g.id = sg.group_id WHERE sg.student_id = ? AND g.teacher_id = ? LIMIT 1`)
-          .bind(studentId, user.teacher_id)
+          .prepare(`SELECT 1 FROM student_groups sg JOIN groups g ON g.id = sg.group_id AND g.tenant_id = ? WHERE sg.tenant_id = ? AND sg.student_id = ? AND g.teacher_id = ? LIMIT 1`)
+          .bind(tenantId, tenantId, studentId, user.teacher_id)
           .first();
         if (!assigned) return json({error: 'هذا الطالب غير مسجل في مجموعاتك.'}, 403);
       }
-      const detail = await getStudentFullDetails(db, studentId);
+      const detail = await getStudentFullDetails(db, studentId, tenantId);
       if (!detail) return json({error: 'الطالب غير موجود.'}, 404);
       return json(detail);
     }
@@ -1509,7 +2814,10 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     if ((m = path.match(/^\/students\/(\d+)$/)) && method === 'PUT') {
       if (!hasRole(user, ['admin'])) return json({error: 'غير مصرح.'}, 403);
       const studentId = Number(m[1]);
-      const existing = await db.prepare('SELECT * FROM students WHERE id = ?').bind(studentId).first<Record<string, unknown>>();
+      const existing = await db
+        .prepare('SELECT * FROM students WHERE id = ? AND tenant_id = ?')
+        .bind(studentId, tenantId)
+        .first<Record<string, unknown>>();
       if (!existing) return json({error: 'الطالب غير موجود.'}, 404);
 
       const body = await readJsonBody(request);
@@ -1540,22 +2848,32 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
 
       const dup = await db
-        .prepare('SELECT student_code FROM students WHERE phone = ? AND id != ?')
+        .prepare('SELECT student_code, tenant_id FROM students WHERE phone = ? AND id != ?')
         .bind(phone, studentId)
-        .first<{student_code: string}>();
-      if (dup) return json({error: `رقم الهاتف مستخدم بالفعل للطالب ${dup.student_code}.`}, 409);
+        .first<{student_code: string; tenant_id: number}>();
+      if (dup) {
+        return json(
+          {
+            error:
+              dup.tenant_id === tenantId
+                ? `رقم الهاتف مستخدم بالفعل للطالب ${dup.student_code}.`
+                : 'رقم الهاتف مستخدم مسبقاً في المنصة.',
+          },
+          409
+        );
+      }
 
       const stmts: D1PreparedStatement[] = [
         db
           .prepare(
             `UPDATE students SET full_name = ?, phone = ?, parent_phone = ?, stage = ?, grade = ?,
               school_name = ?, address = ?, photo_data = ?, custom_monthly_fee = ?, notes = ?, updated_at = datetime('now')
-             WHERE id = ?`
+             WHERE id = ? AND tenant_id = ?`
           )
-          .bind(fullName, phone, parentPhone, stage, grade, schoolName, address, photoData, customFee, notes, studentId),
+          .bind(fullName, phone, parentPhone, stage, grade, schoolName, address, photoData, customFee, notes, studentId, tenantId),
         db
-          .prepare(`UPDATE users SET full_name = ?, phone = ?, updated_at = datetime('now') WHERE student_id = ? AND role = 'student'`)
-          .bind(fullName, phone, studentId),
+          .prepare(`UPDATE users SET full_name = ?, phone = ?, updated_at = datetime('now') WHERE student_id = ? AND tenant_id = ? AND role = 'student'`)
+          .bind(fullName, phone, studentId, tenantId),
       ];
       if (newPassword.length > 0 && newPassword.length < 6) {
         return json({error: 'كلمة المرور الجديدة يجب أن لا تقل عن 6 أحرف.'}, 400);
@@ -1564,29 +2882,39 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (newPassword.length >= 6) {
         const passHash = await hashPasswordWeb(newPassword);
         stmts.push(
-          db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE student_id = ? AND role = 'student'`).bind(passHash, studentId),
-          db.prepare(`DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE student_id = ? AND role = 'student')`).bind(studentId)
+          db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE student_id = ? AND tenant_id = ? AND role = 'student'`).bind(passHash, studentId, tenantId),
+          db.prepare(`DELETE FROM sessions WHERE tenant_id = ? AND user_id IN (SELECT id FROM users WHERE student_id = ? AND tenant_id = ? AND role = 'student')`).bind(tenantId, studentId, tenantId)
         );
         passwordResetDone = true;
       }
       if (Array.isArray(body.group_ids)) {
         const desiredIds = new Set<number>(body.group_ids.map(Number).filter((n) => Number.isInteger(n) && n > 0));
-        const currentRows = await db.prepare('SELECT group_id FROM student_groups WHERE student_id = ?').bind(studentId).all<{group_id: number}>();
+        const currentRows = await db
+          .prepare('SELECT group_id FROM student_groups WHERE student_id = ? AND tenant_id = ?')
+          .bind(studentId, tenantId)
+          .all<{group_id: number}>();
         for (const r of currentRows.results) {
           if (!desiredIds.has(r.group_id)) {
-            stmts.push(db.prepare(`UPDATE student_groups SET status = 'inactive' WHERE student_id = ? AND group_id = ?`).bind(studentId, r.group_id));
+            stmts.push(
+              db
+                .prepare(`UPDATE student_groups SET status = 'inactive' WHERE student_id = ? AND group_id = ? AND tenant_id = ?`)
+                .bind(studentId, r.group_id, tenantId)
+            );
           }
         }
         for (const gid of desiredIds) {
+          const validG = await db.prepare('SELECT id FROM groups WHERE id = ? AND tenant_id = ?').bind(gid, tenantId).first();
+          if (!validG) continue;
           stmts.push(
             db
-              .prepare(`INSERT INTO student_groups (student_id, group_id, status) VALUES (?, ?, 'active') ON CONFLICT(student_id, group_id) DO UPDATE SET status = 'active'`)
-              .bind(studentId, gid)
+              .prepare(`INSERT INTO student_groups (tenant_id, student_id, group_id, status) VALUES (?, ?, ?, 'active') ON CONFLICT(student_id, group_id) DO UPDATE SET status = 'active'`)
+              .bind(tenantId, studentId, gid)
           );
         }
       }
       await db.batch(stmts);
       await writeAuditLog(db, {
+        tenantId,
         userId: user.id,
         action: passwordResetDone ? 'ADMIN_RESET_STUDENT_PASSWORD' : 'UPDATE_STUDENT',
         entityType: 'student',
@@ -1612,8 +2940,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
 
       const student = await db
-        .prepare('SELECT id, student_code, full_name, phone, status FROM students WHERE id = ?')
-        .bind(studentId)
+        .prepare('SELECT id, student_code, full_name, phone, status FROM students WHERE id = ? AND tenant_id = ?')
+        .bind(studentId, tenantId)
         .first<{id: number; student_code: string; full_name: string; phone: string; status: string}>();
       if (!student) return json({error: 'الطالب غير موجود.'}, 404);
       if (student.status === 'rejected' || student.status === 'archived') {
@@ -1622,8 +2950,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
       const passHash = await hashPasswordWeb(newPassword);
       const linkedUser = await db
-        .prepare(`SELECT id FROM users WHERE student_id = ? AND role = 'student' LIMIT 1`)
-        .bind(studentId)
+        .prepare(`SELECT id FROM users WHERE student_id = ? AND tenant_id = ? AND role = 'student' LIMIT 1`)
+        .bind(studentId, tenantId)
         .first<{id: number}>();
 
       let targetUserId: number;
@@ -1631,17 +2959,17 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         targetUserId = linkedUser.id;
         await db.batch([
           db
-            .prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`)
-            .bind(passHash, targetUserId),
-          db.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(targetUserId),
+            .prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ? AND tenant_id = ?`)
+            .bind(passHash, targetUserId, tenantId),
+          db.prepare(`DELETE FROM sessions WHERE user_id = ? AND tenant_id = ?`).bind(targetUserId, tenantId),
         ]);
       } else if (student.status === 'approved') {
         const ins = await db
           .prepare(
-            `INSERT INTO users (username, full_name, phone, password_hash, role, student_id, status)
-             VALUES (?, ?, ?, ?, 'student', ?, 'active')`
+            `INSERT INTO users (tenant_id, username, full_name, phone, password_hash, role, student_id, status)
+             VALUES (?, ?, ?, ?, ?, 'student', ?, 'active')`
           )
-          .bind(student.student_code.toLowerCase(), student.full_name, student.phone, passHash, student.id)
+          .bind(tenantId, student.student_code.toLowerCase(), student.full_name, student.phone, passHash, student.id)
           .run();
         targetUserId = Number(ins.meta.last_row_id);
       } else {
@@ -1649,6 +2977,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
 
       await writeAuditLog(db, {
+        tenantId,
         userId: user.id,
         action: 'ADMIN_RESET_STUDENT_PASSWORD',
         entityType: 'student',
@@ -1666,34 +2995,38 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     if ((m = path.match(/^\/students\/(\d+)\/archive$/)) && method === 'POST') {
       if (!hasRole(user, ['admin'])) return json({error: 'غير مصرح.'}, 403);
       const studentId = Number(m[1]);
+      const exists = await db.prepare('SELECT id FROM students WHERE id = ? AND tenant_id = ?').bind(studentId, tenantId).first();
+      if (!exists) return json({error: 'الطالب غير موجود.'}, 404);
       await db.batch([
-        db.prepare(`UPDATE students SET status = 'archived', updated_at = datetime('now') WHERE id = ?`).bind(studentId),
-        db.prepare(`UPDATE users SET status = 'inactive', updated_at = datetime('now') WHERE student_id = ? AND role = 'student'`).bind(studentId),
+        db.prepare(`UPDATE students SET status = 'archived', updated_at = datetime('now') WHERE id = ? AND tenant_id = ?`).bind(studentId, tenantId),
+        db.prepare(`UPDATE users SET status = 'inactive', updated_at = datetime('now') WHERE student_id = ? AND tenant_id = ? AND role = 'student'`).bind(studentId, tenantId),
       ]);
-      await writeAuditLog(db, {userId: user.id, action: 'ARCHIVE_STUDENT', entityType: 'student', entityId: studentId, ipAddress: ip});
+      await writeAuditLog(db, {tenantId, userId: user.id, action: 'ARCHIVE_STUDENT', entityType: 'student', entityId: studentId, ipAddress: ip});
       return json({success: true, message: 'تم أرشفة الطالب مع الحفاظ على رقمه التعريفي وسجلاته التاريخية.'});
     }
 
     if ((m = path.match(/^\/students\/(\d+)\/restore$/)) && method === 'POST') {
       if (!hasRole(user, ['admin'])) return json({error: 'غير مصرح.'}, 403);
       const studentId = Number(m[1]);
+      const exists = await db.prepare('SELECT id FROM students WHERE id = ? AND tenant_id = ?').bind(studentId, tenantId).first();
+      if (!exists) return json({error: 'الطالب غير موجود.'}, 404);
       await db.batch([
-        db.prepare(`UPDATE students SET status = 'approved', updated_at = datetime('now') WHERE id = ?`).bind(studentId),
-        db.prepare(`UPDATE users SET status = 'active', updated_at = datetime('now') WHERE student_id = ? AND role = 'student'`).bind(studentId),
+        db.prepare(`UPDATE students SET status = 'approved', updated_at = datetime('now') WHERE id = ? AND tenant_id = ?`).bind(studentId, tenantId),
+        db.prepare(`UPDATE users SET status = 'active', updated_at = datetime('now') WHERE student_id = ? AND tenant_id = ? AND role = 'student'`).bind(studentId, tenantId),
       ]);
-      await writeAuditLog(db, {userId: user.id, action: 'RESTORE_STUDENT', entityType: 'student', entityId: studentId, ipAddress: ip});
+      await writeAuditLog(db, {tenantId, userId: user.id, action: 'RESTORE_STUDENT', entityType: 'student', entityId: studentId, ipAddress: ip});
       return json({success: true, message: 'تم استعادة حساب الطالب وتفعيله بنجاح.'});
     }
 
     // =======================================================================
-    // 6. TEACHERS MANAGEMENT
+    // 6. TEACHERS MANAGEMENT (TENANT-SCOPED)
     // =======================================================================
     if (path === '/teachers' && method === 'GET') {
       if (!hasRole(user, ['admin', 'teacher', 'accountant', 'attendance_operator'])) return json({error: 'غير مصرح.'}, 403);
       const currentMonth = getCurrentBillingMonth();
       const includeArchived = url.searchParams.get('include_archived') === '1';
-      let where = includeArchived ? 'WHERE 1=1' : "WHERE t.status = 'active'";
-      const params: unknown[] = [currentMonth, currentMonth];
+      let where = includeArchived ? 'WHERE t.tenant_id = ?' : "WHERE t.tenant_id = ? AND t.status = 'active'";
+      const params: unknown[] = [currentMonth, currentMonth, tenantId];
       if (user.role === 'teacher' && user.teacher_id != null) {
         where += ' AND t.id = ?';
         params.push(user.teacher_id);
@@ -1701,10 +3034,10 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const rows = await db
         .prepare(
           `SELECT t.*,
-                  (SELECT COUNT(*) FROM groups g WHERE g.teacher_id = t.id AND g.status = 'active') as group_count,
-                  (SELECT COUNT(DISTINCT sg.student_id) FROM student_groups sg JOIN groups g ON g.id = sg.group_id JOIN students s ON s.id = sg.student_id WHERE g.teacher_id = t.id AND sg.status = 'active' AND s.status = 'approved') as student_count,
-                  (SELECT COUNT(*) FROM attendance a JOIN groups g ON g.id = a.group_id WHERE g.teacher_id = t.id AND substr(a.session_date, 1, 7) = ?) as monthly_attendance,
-                  (SELECT COALESCE(SUM(p.amount), 0) FROM payments p WHERE p.teacher_id = t.id AND p.billing_month = ? AND p.is_reversed = 0) as monthly_revenue
+                  (SELECT COUNT(*) FROM groups g WHERE g.teacher_id = t.id AND g.tenant_id = t.tenant_id AND g.status = 'active') as group_count,
+                  (SELECT COUNT(DISTINCT sg.student_id) FROM student_groups sg JOIN groups g ON g.id = sg.group_id AND g.tenant_id = t.tenant_id JOIN students s ON s.id = sg.student_id AND s.tenant_id = t.tenant_id WHERE sg.tenant_id = t.tenant_id AND g.teacher_id = t.id AND sg.status = 'active' AND s.status = 'approved') as student_count,
+                  (SELECT COUNT(*) FROM attendance a JOIN groups g ON g.id = a.group_id AND g.tenant_id = t.tenant_id WHERE a.tenant_id = t.tenant_id AND g.teacher_id = t.id AND substr(a.session_date, 1, 7) = ?) as monthly_attendance,
+                  (SELECT COALESCE(SUM(p.amount), 0) FROM payments p WHERE p.teacher_id = t.id AND p.tenant_id = t.tenant_id AND p.billing_month = ? AND p.is_reversed = 0) as monthly_revenue
            FROM teachers t ${where} ORDER BY t.id DESC`
         )
         .bind(...params)
@@ -1739,18 +3072,19 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
       const code = await nextD1Code(db, 'teacher');
       const ins = await db
-        .prepare(`INSERT INTO teachers (teacher_code, full_name, phone, subject, status, notes) VALUES (?, ?, ?, ?, 'active', ?)`)
-        .bind(code, fullName, phone, subject, notes)
+        .prepare(`INSERT INTO teachers (tenant_id, teacher_code, full_name, phone, subject, status, notes) VALUES (?, ?, ?, ?, ?, 'active', ?)`)
+        .bind(tenantId, code, fullName, phone, subject, notes)
         .run();
       const teacherId = ins.meta.last_row_id;
       if (createAccount) {
         const passHash = await hashPasswordWeb(password);
         await db
-          .prepare(`INSERT INTO users (username, full_name, phone, password_hash, role, teacher_id, status) VALUES (?, ?, ?, ?, 'teacher', ?, 'active')`)
-          .bind(username, fullName, phone, passHash, teacherId)
+          .prepare(`INSERT INTO users (tenant_id, username, full_name, phone, password_hash, role, teacher_id, status) VALUES (?, ?, ?, ?, ?, 'teacher', ?, 'active')`)
+          .bind(tenantId, username, fullName, phone, passHash, teacherId)
           .run();
       }
       await writeAuditLog(db, {
+        tenantId,
         userId: user.id,
         action: 'CREATE_TEACHER',
         entityType: 'teacher',
@@ -1764,7 +3098,10 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     if ((m = path.match(/^\/teachers\/(\d+)$/)) && method === 'PUT') {
       if (!hasRole(user, ['admin'])) return json({error: 'غير مصرح.'}, 403);
       const teacherId = Number(m[1]);
-      const existing = await db.prepare('SELECT * FROM teachers WHERE id = ?').bind(teacherId).first<Record<string, unknown>>();
+      const existing = await db
+        .prepare('SELECT * FROM teachers WHERE id = ? AND tenant_id = ?')
+        .bind(teacherId, tenantId)
+        .first<Record<string, unknown>>();
       if (!existing) return json({error: 'المعلم غير موجود.'}, 404);
       const body = await readJsonBody(request);
       const fullName = cleanText(body.full_name ?? existing.full_name, 140);
@@ -1776,20 +3113,23 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         return json({error: 'رقم الهاتف مستخدم لمعلم آخر.'}, 409);
       }
       await db
-        .prepare(`UPDATE teachers SET full_name = ?, phone = ?, subject = ?, notes = ?, updated_at = datetime('now') WHERE id = ?`)
-        .bind(fullName, phone, subject, notes, teacherId)
+        .prepare(`UPDATE teachers SET full_name = ?, phone = ?, subject = ?, notes = ?, updated_at = datetime('now') WHERE id = ? AND tenant_id = ?`)
+        .bind(fullName, phone, subject, notes, teacherId, tenantId)
         .run();
-      await writeAuditLog(db, {userId: user.id, action: 'UPDATE_TEACHER', entityType: 'teacher', entityId: teacherId, details: {fullName, phone, subject}, ipAddress: ip});
+      await writeAuditLog(db, {tenantId, userId: user.id, action: 'UPDATE_TEACHER', entityType: 'teacher', entityId: teacherId, details: {fullName, phone, subject}, ipAddress: ip});
       return json({success: true, message: 'تم تحديث بيانات المعلم.'});
     }
 
     if ((m = path.match(/^\/teachers\/(\d+)\/archive$/)) && method === 'POST') {
       if (!hasRole(user, ['admin'])) return json({error: 'غير مصرح.'}, 403);
       const teacherId = Number(m[1]);
+      const exists = await db.prepare('SELECT id FROM teachers WHERE id = ? AND tenant_id = ?').bind(teacherId, tenantId).first();
+      if (!exists) return json({error: 'المعلم غير موجود.'}, 404);
       const body = await readJsonBody(request);
       const targetStatus = body.status === 'active' ? 'active' : 'archived';
-      await db.prepare(`UPDATE teachers SET status = ?, updated_at = datetime('now') WHERE id = ?`).bind(targetStatus, teacherId).run();
+      await db.prepare(`UPDATE teachers SET status = ?, updated_at = datetime('now') WHERE id = ? AND tenant_id = ?`).bind(targetStatus, teacherId, tenantId).run();
       await writeAuditLog(db, {
+        tenantId,
         userId: user.id,
         action: targetStatus === 'archived' ? 'ARCHIVE_TEACHER' : 'RESTORE_TEACHER',
         entityType: 'teacher',
@@ -1807,41 +3147,44 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
       const qMonth = url.searchParams.get('billing_month');
       const billingMonth = isValidBillingMonth(qMonth) ? qMonth : getCurrentBillingMonth();
-      const teacher = await db.prepare('SELECT * FROM teachers WHERE id = ?').bind(teacherId).first();
+      const teacher = await db.prepare('SELECT * FROM teachers WHERE id = ? AND tenant_id = ?').bind(teacherId, tenantId).first();
       if (!teacher) return json({error: 'المعلم غير موجود.'}, 404);
 
       const [groupsRes, studentsRes] = await Promise.all([
         db
           .prepare(
             `SELECT g.*,
-                    (SELECT COUNT(*) FROM student_groups sg WHERE sg.group_id = g.id AND sg.status = 'active') as student_count,
-                    (SELECT COUNT(*) FROM attendance a WHERE a.group_id = g.id AND substr(a.session_date, 1, 7) = ?) as attendance_count,
-                    (SELECT COALESCE(SUM(p.amount), 0) FROM payments p WHERE p.group_id = g.id AND p.billing_month = ? AND p.is_reversed = 0) as collected_amount,
-                    (SELECT COALESCE(SUM(mf.remaining_amount), 0) FROM monthly_fees mf WHERE mf.group_id = g.id AND mf.billing_month = ? AND mf.status IN ('unpaid', 'partial')) as remaining_amount
-             FROM groups g WHERE g.teacher_id = ?`
+                    (SELECT COUNT(*) FROM student_groups sg WHERE sg.group_id = g.id AND sg.tenant_id = g.tenant_id AND sg.status = 'active') as student_count,
+                    (SELECT COUNT(*) FROM attendance a WHERE a.group_id = g.id AND a.tenant_id = g.tenant_id AND substr(a.session_date, 1, 7) = ?) as attendance_count,
+                    (SELECT COALESCE(SUM(p.amount), 0) FROM payments p WHERE p.group_id = g.id AND p.tenant_id = g.tenant_id AND p.billing_month = ? AND p.is_reversed = 0) as collected_amount,
+                    (SELECT COALESCE(SUM(mf.remaining_amount), 0) FROM monthly_fees mf WHERE mf.group_id = g.id AND mf.tenant_id = g.tenant_id AND mf.billing_month = ? AND mf.status IN ('unpaid', 'partial')) as remaining_amount
+             FROM groups g WHERE g.teacher_id = ? AND g.tenant_id = ?`
           )
-          .bind(billingMonth, billingMonth, billingMonth, teacherId)
+          .bind(billingMonth, billingMonth, billingMonth, teacherId, tenantId)
           .all(),
         db
           .prepare(
             `SELECT DISTINCT s.id, s.student_code, s.full_name, s.phone, s.stage, s.grade, g.name as group_name
-             FROM student_groups sg JOIN groups g ON g.id = sg.group_id JOIN students s ON s.id = sg.student_id
-             WHERE g.teacher_id = ? AND sg.status = 'active' AND s.status = 'approved' ORDER BY s.full_name ASC`
+             FROM student_groups sg
+             JOIN groups g ON g.id = sg.group_id AND g.tenant_id = ?
+             JOIN students s ON s.id = sg.student_id AND s.tenant_id = ?
+             WHERE sg.tenant_id = ? AND g.teacher_id = ? AND sg.status = 'active' AND s.status = 'approved'
+             ORDER BY s.full_name ASC`
           )
-          .bind(teacherId)
+          .bind(tenantId, tenantId, tenantId, teacherId)
           .all(),
       ]);
       return json({teacher, billingMonth, groups: groupsRes.results, students: studentsRes.results});
     }
 
     // =======================================================================
-    // 7. GROUPS MANAGEMENT
+    // 7. GROUPS MANAGEMENT (TENANT-SCOPED)
     // =======================================================================
     if (path === '/groups' && method === 'GET') {
       if (!hasRole(user, ['admin', 'teacher', 'accountant', 'attendance_operator'])) return json({error: 'غير مصرح.'}, 403);
       const includeArchived = url.searchParams.get('include_archived') === '1';
-      let where = includeArchived ? 'WHERE 1=1' : "WHERE g.status != 'archived'";
-      const params: unknown[] = [];
+      let where = includeArchived ? 'WHERE g.tenant_id = ?' : "WHERE g.tenant_id = ? AND g.status != 'archived'";
+      const params: unknown[] = [tenantId, tenantId];
       if (user.role === 'teacher' && user.teacher_id != null) {
         where += ' AND g.teacher_id = ?';
         params.push(user.teacher_id);
@@ -1849,9 +3192,9 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const rows = await db
         .prepare(
           `SELECT g.*, t.full_name as teacher_name, t.teacher_code,
-                  (SELECT COUNT(*) FROM student_groups sg JOIN students s ON s.id = sg.student_id
-                   WHERE sg.group_id = g.id AND sg.status = 'active' AND s.status = 'approved') as enrolled_count
-           FROM groups g JOIN teachers t ON t.id = g.teacher_id ${where} ORDER BY g.id DESC`
+                  (SELECT COUNT(*) FROM student_groups sg JOIN students s ON s.id = sg.student_id AND s.tenant_id = g.tenant_id
+                   WHERE sg.group_id = g.id AND sg.tenant_id = g.tenant_id AND sg.status = 'active' AND s.status = 'approved') as enrolled_count
+           FROM groups g JOIN teachers t ON t.id = g.teacher_id AND t.tenant_id = ? ${where} ORDER BY g.id DESC`
         )
         .bind(...params)
         .all();
@@ -1874,17 +3217,18 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (!name || !teacherId || !stage || !grade || !daysOfWeek || !startTime || !endTime) {
         return json({error: 'يرجى استكمال جميع حقول المجموعة المطلوبة.'}, 400);
       }
-      if (!(await db.prepare('SELECT id FROM teachers WHERE id = ?').bind(teacherId).first())) {
+      if (!(await db.prepare('SELECT id FROM teachers WHERE id = ? AND tenant_id = ?').bind(teacherId, tenantId).first())) {
         return json({error: 'المعلم المحدد غير موجود.'}, 404);
       }
       const ins = await db
         .prepare(
-          `INSERT INTO groups (name, teacher_id, stage, grade, days_of_week, start_time, end_time, monthly_fee, max_capacity, status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`
+          `INSERT INTO groups (tenant_id, name, teacher_id, stage, grade, days_of_week, start_time, end_time, monthly_fee, max_capacity, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')`
         )
-        .bind(name, teacherId, stage, grade, daysOfWeek, startTime, endTime, monthlyFee, maxCapacity)
+        .bind(tenantId, name, teacherId, stage, grade, daysOfWeek, startTime, endTime, monthlyFee, maxCapacity)
         .run();
       await writeAuditLog(db, {
+        tenantId,
         userId: user.id,
         action: 'CREATE_GROUP',
         entityType: 'group',
@@ -1898,7 +3242,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     if ((m = path.match(/^\/groups\/(\d+)$/)) && method === 'PUT') {
       if (!hasRole(user, ['admin'])) return json({error: 'غير مصرح.'}, 403);
       const groupId = Number(m[1]);
-      const existing = await db.prepare('SELECT * FROM groups WHERE id = ?').bind(groupId).first<Record<string, unknown>>();
+      const existing = await db.prepare('SELECT * FROM groups WHERE id = ? AND tenant_id = ?').bind(groupId, tenantId).first<Record<string, unknown>>();
       if (!existing) return json({error: 'المجموعة غير موجودة.'}, 404);
       const body = await readJsonBody(request);
       const name = cleanText(body.name ?? existing.name, 140);
@@ -1912,22 +3256,26 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const maxCapacity = Math.max(1, Math.floor(Number(body.max_capacity ?? existing.max_capacity) || 30));
       const status = ['active', 'inactive', 'archived'].includes(String(body.status)) ? String(body.status) : String(existing.status);
 
+      if (!(await db.prepare('SELECT id FROM teachers WHERE id = ? AND tenant_id = ?').bind(teacherId, tenantId).first())) {
+        return json({error: 'المعلم المحدد غير موجود.'}, 404);
+      }
+
       await db
         .prepare(
           `UPDATE groups SET name = ?, teacher_id = ?, stage = ?, grade = ?, days_of_week = ?,
             start_time = ?, end_time = ?, monthly_fee = ?, max_capacity = ?, status = ?, updated_at = datetime('now')
-           WHERE id = ?`
+           WHERE id = ? AND tenant_id = ?`
         )
-        .bind(name, teacherId, stage, grade, daysOfWeek, startTime, endTime, monthlyFee, maxCapacity, status, groupId)
+        .bind(name, teacherId, stage, grade, daysOfWeek, startTime, endTime, monthlyFee, maxCapacity, status, groupId, tenantId)
         .run();
-      await writeAuditLog(db, {userId: user.id, action: 'UPDATE_GROUP', entityType: 'group', entityId: groupId, details: {name, monthlyFee, status}, ipAddress: ip});
+      await writeAuditLog(db, {tenantId, userId: user.id, action: 'UPDATE_GROUP', entityType: 'group', entityId: groupId, details: {name, monthlyFee, status}, ipAddress: ip});
       return json({success: true, message: 'تم تحديث بيانات المجموعة.'});
     }
 
     if ((m = path.match(/^\/groups\/(\d+)\/students$/)) && method === 'GET') {
       if (!hasRole(user, ['admin', 'teacher', 'accountant', 'attendance_operator'])) return json({error: 'غير مصرح.'}, 403);
       const groupId = Number(m[1]);
-      const group = await db.prepare('SELECT id, teacher_id FROM groups WHERE id = ?').bind(groupId).first<{id: number; teacher_id: number}>();
+      const group = await db.prepare('SELECT id, teacher_id FROM groups WHERE id = ? AND tenant_id = ?').bind(groupId, tenantId).first<{id: number; teacher_id: number}>();
       if (!group) return json({error: 'المجموعة غير موجودة.'}, 404);
       if (user.role === 'teacher' && user.teacher_id !== group.teacher_id) {
         return json({error: 'لا يمكنك الوصول لطلاب مجموعة معلم آخر.'}, 403);
@@ -1935,10 +3283,11 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const rows = await db
         .prepare(
           `SELECT s.id, s.student_code, s.full_name, s.phone, s.stage, s.grade, sg.custom_monthly_fee, sg.enrolled_at
-           FROM student_groups sg JOIN students s ON s.id = sg.student_id
-           WHERE sg.group_id = ? AND sg.status = 'active' AND s.status = 'approved' ORDER BY s.full_name ASC`
+           FROM student_groups sg JOIN students s ON s.id = sg.student_id AND s.tenant_id = ?
+           WHERE sg.group_id = ? AND sg.tenant_id = ? AND sg.status = 'active' AND s.status = 'approved'
+           ORDER BY s.full_name ASC`
         )
-        .bind(groupId)
+        .bind(tenantId, groupId, tenantId)
         .all();
       return json({students: rows.results});
     }
@@ -1952,20 +3301,31 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         body.custom_monthly_fee !== '' && body.custom_monthly_fee != null
           ? parsePositiveNumber(body.custom_monthly_fee)
           : null;
-      const group = await db.prepare('SELECT id, max_capacity FROM groups WHERE id = ?').bind(groupId).first<{id: number; max_capacity: number}>();
+      const [group, student] = await Promise.all([
+        db.prepare('SELECT id, max_capacity FROM groups WHERE id = ? AND tenant_id = ?').bind(groupId, tenantId).first<{id: number; max_capacity: number}>(),
+        db.prepare('SELECT id FROM students WHERE id = ? AND tenant_id = ?').bind(studentId, tenantId).first<{id: number}>(),
+      ]);
       if (!group) return json({error: 'المجموعة غير موجودة.'}, 404);
-      const enrolledRow = await db.prepare(`SELECT COUNT(*) as c FROM student_groups WHERE group_id = ? AND status = 'active'`).bind(groupId).first<{c: number}>();
-      const alreadyIn = await db.prepare(`SELECT id FROM student_groups WHERE group_id = ? AND student_id = ? AND status = 'active'`).bind(groupId, studentId).first();
+      if (!student) return json({error: 'الطالب غير موجود.'}, 404);
+
+      const enrolledRow = await db
+        .prepare(`SELECT COUNT(*) as c FROM student_groups WHERE group_id = ? AND tenant_id = ? AND status = 'active'`)
+        .bind(groupId, tenantId)
+        .first<{c: number}>();
+      const alreadyIn = await db
+        .prepare(`SELECT id FROM student_groups WHERE group_id = ? AND student_id = ? AND tenant_id = ? AND status = 'active'`)
+        .bind(groupId, studentId, tenantId)
+        .first();
       if (!alreadyIn && (enrolledRow?.c || 0) >= group.max_capacity) {
         return json({error: 'المجموعة وصلت للحد الأقصى للسعة الاستيعابية.'}, 400);
       }
       await db
         .prepare(
-          `INSERT INTO student_groups (student_id, group_id, custom_monthly_fee, status)
-           VALUES (?, ?, ?, 'active')
+          `INSERT INTO student_groups (tenant_id, student_id, group_id, custom_monthly_fee, status)
+           VALUES (?, ?, ?, ?, 'active')
            ON CONFLICT(student_id, group_id) DO UPDATE SET status = 'active', custom_monthly_fee = excluded.custom_monthly_fee`
         )
-        .bind(studentId, groupId, customFee)
+        .bind(tenantId, studentId, groupId, customFee)
         .run();
       return json({success: true, message: 'تم تسكين الطالب في المجموعة بنجاح.'});
     }
@@ -1973,14 +3333,14 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     if ((m = path.match(/^\/groups\/(\d+)\/students\/(\d+)$/)) && method === 'DELETE') {
       if (!hasRole(user, ['admin'])) return json({error: 'غير مصرح.'}, 403);
       await db
-        .prepare(`UPDATE student_groups SET status = 'inactive' WHERE group_id = ? AND student_id = ?`)
-        .bind(Number(m[1]), Number(m[2]))
+        .prepare(`UPDATE student_groups SET status = 'inactive' WHERE group_id = ? AND student_id = ? AND tenant_id = ?`)
+        .bind(Number(m[1]), Number(m[2]), tenantId)
         .run();
       return json({success: true, message: 'تم إلغاء تسجيل الطالب من المجموعة مع الحفاظ على السجلات التاريخية.'});
     }
 
     // =======================================================================
-    // 8. QR ATTENDANCE SCANNER & LOGS
+    // 8. QR ATTENDANCE SCANNER & LOGS (TENANT-SCOPED)
     // =======================================================================
     if (path === '/attendance/scan' && method === 'POST') {
       if (!hasRole(user, ['admin', 'teacher', 'attendance_operator'])) return json({error: 'غير مصرح.'}, 403);
@@ -1994,8 +3354,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
       if (!groupId) return json({error: 'يرجى اختيار المجموعة الدراسية قبل تسجيل الحضور.'}, 400);
       const group = await db
-        .prepare(`SELECT g.*, t.full_name as teacher_name FROM groups g JOIN teachers t ON t.id = g.teacher_id WHERE g.id = ?`)
-        .bind(groupId)
+        .prepare(`SELECT g.*, t.full_name as teacher_name FROM groups g JOIN teachers t ON t.id = g.teacher_id AND t.tenant_id = g.tenant_id WHERE g.id = ? AND g.tenant_id = ?`)
+        .bind(groupId, tenantId)
         .first<{id: number; name: string; teacher_id: number; teacher_name: string}>();
       if (!group) return json({error: 'المجموعة المختارة غير موجودة.'}, 404);
       if (user.role === 'teacher' && user.teacher_id !== group.teacher_id) {
@@ -2004,13 +3364,22 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
       let student: Record<string, unknown> | null = null;
       if (qrToken) {
-        student = await db.prepare('SELECT * FROM students WHERE qr_token = ? OR UPPER(student_code) = ?').bind(qrToken, qrToken.toUpperCase()).first();
+        student = await db
+          .prepare('SELECT * FROM students WHERE tenant_id = ? AND (qr_token = ? OR UPPER(student_code) = ?)')
+          .bind(tenantId, qrToken, qrToken.toUpperCase())
+          .first();
       } else if (studentCode) {
-        student = await db.prepare('SELECT * FROM students WHERE UPPER(student_code) = ?').bind(studentCode).first();
+        student = await db
+          .prepare('SELECT * FROM students WHERE tenant_id = ? AND UPPER(student_code) = ?')
+          .bind(tenantId, studentCode)
+          .first();
       } else if (studentIdParam) {
-        student = await db.prepare('SELECT * FROM students WHERE id = ?').bind(studentIdParam).first();
+        student = await db
+          .prepare('SELECT * FROM students WHERE tenant_id = ? AND id = ?')
+          .bind(tenantId, studentIdParam)
+          .first();
       }
-      if (!student) return json({error: 'رمز الـ QR غير مطابق لأي طالب مسجل في قاعدة البيانات.'}, 404);
+      if (!student) return json({error: 'رمز الـ QR غير مطابق لأي طالب مسجل في هذه المؤسسة.'}, 404);
 
       const sId = Number(student.id);
       if (student.status !== 'approved') {
@@ -2026,8 +3395,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
 
       const enrollment = await db
-        .prepare(`SELECT id FROM student_groups WHERE student_id = ? AND group_id = ? AND status = 'active'`)
-        .bind(sId, groupId)
+        .prepare(`SELECT id FROM student_groups WHERE tenant_id = ? AND student_id = ? AND group_id = ? AND status = 'active'`)
+        .bind(tenantId, sId, groupId)
         .first();
       if (!enrollment) {
         return json({error: `الطالب ${student.full_name} (${student.student_code}) غير مسجل في مجموعة "${group.name}".`}, 400);
@@ -2035,9 +3404,18 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
       const currentMonth = sessionDate.slice(0, 7);
       const [feeRow, outRow, existingAtt] = await Promise.all([
-        db.prepare(`SELECT status, final_amount, paid_amount, remaining_amount FROM monthly_fees WHERE student_id = ? AND group_id = ? AND billing_month = ?`).bind(sId, groupId, currentMonth).first<{status: string; remaining_amount: number}>(),
-        db.prepare(`SELECT COALESCE(SUM(remaining_amount), 0) as total FROM monthly_fees WHERE student_id = ? AND status IN ('unpaid', 'partial')`).bind(sId).first<{total: number}>(),
-        db.prepare('SELECT id, scanned_at FROM attendance WHERE student_id = ? AND group_id = ? AND session_date = ?').bind(sId, groupId, sessionDate).first<{id: number; scanned_at: string}>(),
+        db
+          .prepare(`SELECT status, final_amount, paid_amount, remaining_amount FROM monthly_fees WHERE tenant_id = ? AND student_id = ? AND group_id = ? AND billing_month = ?`)
+          .bind(tenantId, sId, groupId, currentMonth)
+          .first<{status: string; remaining_amount: number}>(),
+        db
+          .prepare(`SELECT COALESCE(SUM(remaining_amount), 0) as total FROM monthly_fees WHERE tenant_id = ? AND student_id = ? AND status IN ('unpaid', 'partial')`)
+          .bind(tenantId, sId)
+          .first<{total: number}>(),
+        db
+          .prepare('SELECT id, scanned_at FROM attendance WHERE tenant_id = ? AND student_id = ? AND group_id = ? AND session_date = ?')
+          .bind(tenantId, sId, groupId, sessionDate)
+          .first<{id: number; scanned_at: string}>(),
       ]);
 
       const studentPayload = {
@@ -2068,11 +3446,12 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
       const scannedAt = new Date().toISOString();
       const ins = await db
-        .prepare(`INSERT INTO attendance (student_id, group_id, session_date, scanned_at, method, recorded_by) VALUES (?, ?, ?, ?, ?, ?)`)
-        .bind(sId, groupId, sessionDate, scannedAt, scanMethod, user.id)
+        .prepare(`INSERT INTO attendance (tenant_id, student_id, group_id, session_date, scanned_at, method, recorded_by) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .bind(tenantId, sId, groupId, sessionDate, scannedAt, scanMethod, user.id)
         .run();
 
       await writeAuditLog(db, {
+        tenantId,
         userId: user.id,
         action: 'RECORD_ATTENDANCE',
         entityType: 'attendance',
@@ -2100,8 +3479,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const date = isValidIsoDate(qDate) ? qDate : '';
       const groupId = url.searchParams.get('group_id') ? Number(url.searchParams.get('group_id')) : null;
       const search = cleanText(url.searchParams.get('search'), 100);
-      const conditions: string[] = [];
-      const params: unknown[] = [];
+      const conditions: string[] = ['a.tenant_id = ?'];
+      const params: unknown[] = [tenantId, tenantId, tenantId, tenantId];
 
       if (date) {
         conditions.push('a.session_date = ?');
@@ -2119,16 +3498,16 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         conditions.push('g.teacher_id = ?');
         params.push(user.teacher_id);
       }
-      const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+      const whereSql = `WHERE ${conditions.join(' AND ')}`;
       const rows = await db
         .prepare(
           `SELECT a.id, a.session_date, a.scanned_at, a.method, a.notes,
                   s.id as student_id, s.student_code, s.full_name as student_name,
                   g.id as group_id, g.name as group_name, t.full_name as teacher_name, u.full_name as recorded_by_name
            FROM attendance a
-           JOIN students s ON s.id = a.student_id
-           JOIN groups g ON g.id = a.group_id
-           JOIN teachers t ON t.id = g.teacher_id
+           JOIN students s ON s.id = a.student_id AND s.tenant_id = ?
+           JOIN groups g ON g.id = a.group_id AND g.tenant_id = ?
+           JOIN teachers t ON t.id = g.teacher_id AND t.tenant_id = ?
            LEFT JOIN users u ON u.id = a.recorded_by
            ${whereSql}
            ORDER BY a.session_date DESC, a.scanned_at DESC LIMIT 300`
@@ -2139,7 +3518,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     }
 
     // =======================================================================
-    // 9. MONTHLY SUBSCRIPTIONS
+    // 9. MONTHLY SUBSCRIPTIONS (TENANT-SCOPED)
     // =======================================================================
     if (path === '/subscriptions/lookup' && method === 'GET') {
       if (!hasRole(user, ['admin', 'accountant'])) return json({error: 'غير مصرح.'}, 403);
@@ -2178,27 +3557,27 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           .prepare(
             `SELECT id, student_code, full_name, phone, parent_phone, stage, grade, school_name, address,
                     photo_data, status, custom_monthly_fee, notes, created_at, approved_at
-             FROM students WHERE id = ?`
+             FROM students WHERE id = ? AND tenant_id = ?`
           )
-          .bind(studentIdParam)
+          .bind(studentIdParam, tenantId)
           .first<LookupStudent>();
       } else if (qrToken) {
         studentRow = await db
           .prepare(
             `SELECT id, student_code, full_name, phone, parent_phone, stage, grade, school_name, address,
                     photo_data, status, custom_monthly_fee, notes, created_at, approved_at
-             FROM students WHERE qr_token = ? OR UPPER(student_code) = ?`
+             FROM students WHERE tenant_id = ? AND (qr_token = ? OR UPPER(student_code) = ?)`
           )
-          .bind(qrToken, qrToken.toUpperCase())
+          .bind(tenantId, qrToken, qrToken.toUpperCase())
           .first<LookupStudent>();
       } else if (studentCode) {
         studentRow = await db
           .prepare(
             `SELECT id, student_code, full_name, phone, parent_phone, stage, grade, school_name, address,
                     photo_data, status, custom_monthly_fee, notes, created_at, approved_at
-             FROM students WHERE UPPER(student_code) = ?`
+             FROM students WHERE tenant_id = ? AND UPPER(student_code) = ?`
           )
-          .bind(studentCode)
+          .bind(tenantId, studentCode)
           .first<LookupStudent>();
       }
 
@@ -2216,12 +3595,12 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
                   g.name as group_name, g.days_of_week, g.start_time, g.end_time, g.monthly_fee, g.status as group_status,
                   t.id as teacher_id, t.full_name as teacher_name, t.subject
            FROM student_groups sg
-           JOIN groups g ON g.id = sg.group_id
-           JOIN teachers t ON t.id = g.teacher_id
-           WHERE sg.student_id = ? AND sg.status = 'active' AND g.status != 'archived'
+           JOIN groups g ON g.id = sg.group_id AND g.tenant_id = ?
+           JOIN teachers t ON t.id = g.teacher_id AND t.tenant_id = ?
+           WHERE sg.student_id = ? AND sg.tenant_id = ? AND sg.status = 'active' AND g.status != 'archived'
            ORDER BY g.name ASC`
         )
-        .bind(studentRow.id)
+        .bind(tenantId, tenantId, studentRow.id, tenantId)
         .all<{
           enrollment_id: number;
           group_id: number;
@@ -2239,7 +3618,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         }>();
 
       if (ensureCurrentMonth && studentRow.status === 'approved' && groupsRes.results.length > 0) {
-        const defaultFee = parsePositiveNumber(await getSetting(db, 'default_monthly_fee', '300'), 300);
+        const defaultFee = parsePositiveNumber(await getSetting(db, 'default_monthly_fee', '300', tenantId), 300);
         const stmts: D1PreparedStatement[] = [];
         for (const g of groupsRes.results) {
           if (g.group_status !== 'active') continue;
@@ -2249,11 +3628,11 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
             db
               .prepare(
                 `INSERT OR IGNORE INTO monthly_fees (
-                  student_id, group_id, billing_month, base_amount, discount_amount,
+                  tenant_id, student_id, group_id, billing_month, base_amount, discount_amount,
                   final_amount, paid_amount, remaining_amount, is_exempt, status
-                ) VALUES (?, ?, ?, ?, 0, ?, 0, ?, 0, ?)`
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, 0, ?, 0, ?)`
               )
-              .bind(studentRow.id, g.group_id, currentMonth, baseAmount, calc.final_amount, calc.remaining_amount, calc.status)
+              .bind(tenantId, studentRow.id, g.group_id, currentMonth, baseAmount, calc.final_amount, calc.remaining_amount, calc.status)
           );
         }
         if (stmts.length > 0) await db.batch(stmts);
@@ -2265,16 +3644,16 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
             `SELECT mf.*, s.student_code, s.full_name as student_name, s.phone as student_phone,
                     g.name as group_name, g.teacher_id, t.full_name as teacher_name
              FROM monthly_fees mf
-             JOIN students s ON s.id = mf.student_id
-             JOIN groups g ON g.id = mf.group_id
-             JOIN teachers t ON t.id = g.teacher_id
-             WHERE mf.student_id = ?
+             JOIN students s ON s.id = mf.student_id AND s.tenant_id = ?
+             JOIN groups g ON g.id = mf.group_id AND g.tenant_id = ?
+             JOIN teachers t ON t.id = g.teacher_id AND t.tenant_id = ?
+             WHERE mf.student_id = ? AND mf.tenant_id = ?
              ORDER BY
                CASE WHEN mf.status IN ('unpaid', 'partial') THEN 0 ELSE 1 END ASC,
                mf.billing_month DESC,
                g.name ASC`
           )
-          .bind(studentRow.id)
+          .bind(tenantId, tenantId, tenantId, studentRow.id, tenantId)
           .all(),
         db
           .prepare(
@@ -2283,25 +3662,25 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
                     pr.reversal_number, pr.reason as reversal_reason, pr.created_at as reversed_at,
                     mf.final_amount as fee_final_amount, mf.paid_amount as fee_paid_amount, mf.remaining_amount as fee_remaining_amount
              FROM payments p
-             JOIN students s ON s.id = p.student_id
-             JOIN groups g ON g.id = p.group_id
-             JOIN teachers t ON t.id = p.teacher_id
+             JOIN students s ON s.id = p.student_id AND s.tenant_id = ?
+             JOIN groups g ON g.id = p.group_id AND g.tenant_id = ?
+             JOIN teachers t ON t.id = p.teacher_id AND t.tenant_id = ?
              LEFT JOIN users u ON u.id = p.recorded_by
-             LEFT JOIN payment_reversals pr ON pr.payment_id = p.id
-             LEFT JOIN monthly_fees mf ON mf.id = p.monthly_fee_id
-             WHERE p.student_id = ?
+             LEFT JOIN payment_reversals pr ON pr.payment_id = p.id AND pr.tenant_id = ?
+             LEFT JOIN monthly_fees mf ON mf.id = p.monthly_fee_id AND mf.tenant_id = ?
+             WHERE p.student_id = ? AND p.tenant_id = ?
              ORDER BY p.created_at DESC LIMIT 30`
           )
-          .bind(studentRow.id)
+          .bind(tenantId, tenantId, tenantId, tenantId, tenantId, studentRow.id, tenantId)
           .all(),
         db
           .prepare(
             `SELECT
-              COALESCE((SELECT SUM(final_amount) FROM monthly_fees WHERE student_id = ? AND is_exempt = 0), 0) as total_billed,
-              COALESCE((SELECT SUM(amount) FROM payments WHERE student_id = ? AND is_reversed = 0), 0) as total_paid,
-              COALESCE((SELECT SUM(remaining_amount) FROM monthly_fees WHERE student_id = ? AND status IN ('unpaid', 'partial')), 0) as outstanding_balance`
+              COALESCE((SELECT SUM(final_amount) FROM monthly_fees WHERE student_id = ? AND tenant_id = ? AND is_exempt = 0), 0) as total_billed,
+              COALESCE((SELECT SUM(amount) FROM payments WHERE student_id = ? AND tenant_id = ? AND is_reversed = 0), 0) as total_paid,
+              COALESCE((SELECT SUM(remaining_amount) FROM monthly_fees WHERE student_id = ? AND tenant_id = ? AND status IN ('unpaid', 'partial')), 0) as outstanding_balance`
           )
-          .bind(studentRow.id, studentRow.id, studentRow.id)
+          .bind(studentRow.id, tenantId, studentRow.id, tenantId, studentRow.id, tenantId)
           .first<{total_billed: number; total_paid: number; outstanding_balance: number}>(),
       ]);
 
@@ -2322,8 +3701,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const groupId = url.searchParams.get('group_id') ? Number(url.searchParams.get('group_id')) : null;
       const status = url.searchParams.get('status') || 'all';
       const search = cleanText(url.searchParams.get('search'), 100);
-      const conditions: string[] = [];
-      const params: unknown[] = [];
+      const conditions: string[] = ['mf.tenant_id = ?'];
+      const params: unknown[] = [tenantId, tenantId, tenantId, tenantId];
 
       if (billingMonth) {
         conditions.push('mf.billing_month = ?');
@@ -2345,22 +3724,25 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         conditions.push('g.teacher_id = ?');
         params.push(user.teacher_id);
       }
-      const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+      const whereSql = `WHERE ${conditions.join(' AND ')}`;
       const [subsRes, monthsRes] = await Promise.all([
         db
           .prepare(
             `SELECT mf.*, s.student_code, s.full_name as student_name, s.phone as student_phone,
                     g.name as group_name, g.teacher_id, t.full_name as teacher_name
              FROM monthly_fees mf
-             JOIN students s ON s.id = mf.student_id
-             JOIN groups g ON g.id = mf.group_id
-             JOIN teachers t ON t.id = g.teacher_id
+             JOIN students s ON s.id = mf.student_id AND s.tenant_id = ?
+             JOIN groups g ON g.id = mf.group_id AND g.tenant_id = ?
+             JOIN teachers t ON t.id = g.teacher_id AND t.tenant_id = ?
              ${whereSql}
              ORDER BY mf.billing_month DESC, s.full_name ASC`
           )
           .bind(...params)
           .all(),
-        db.prepare('SELECT DISTINCT billing_month FROM monthly_fees ORDER BY billing_month DESC').all<{billing_month: string}>(),
+        db
+          .prepare('SELECT DISTINCT billing_month FROM monthly_fees WHERE tenant_id = ? ORDER BY billing_month DESC')
+          .bind(tenantId)
+          .all<{billing_month: string}>(),
       ]);
       return json({subscriptions: subsRes.results, months: monthsRes.results.map((r) => r.billing_month)});
     }
@@ -2370,19 +3752,19 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const body = await readJsonBody(request);
       const billingMonth = isValidBillingMonth(body.billing_month) ? body.billing_month : getCurrentBillingMonth();
       const groupId = body.group_id ? Number(body.group_id) : null;
-      const defaultFee = parsePositiveNumber(await getSetting(db, 'default_monthly_fee', '300'), 300);
+      const defaultFee = parsePositiveNumber(await getSetting(db, 'default_monthly_fee', '300', tenantId), 300);
 
       const enrollmentsRes = await db
         .prepare(
           `SELECT sg.student_id, sg.group_id, sg.custom_monthly_fee as sg_fee,
                   s.custom_monthly_fee as student_fee, g.monthly_fee as group_fee
            FROM student_groups sg
-           JOIN students s ON s.id = sg.student_id
-           JOIN groups g ON g.id = sg.group_id
-           WHERE sg.status = 'active' AND s.status = 'approved' AND g.status = 'active'
+           JOIN students s ON s.id = sg.student_id AND s.tenant_id = ?
+           JOIN groups g ON g.id = sg.group_id AND g.tenant_id = ?
+           WHERE sg.tenant_id = ? AND sg.status = 'active' AND s.status = 'approved' AND g.status = 'active'
              ${groupId ? 'AND sg.group_id = ?' : ''}`
         )
-        .bind(...(groupId ? [groupId] : []))
+        .bind(...(groupId ? [tenantId, tenantId, tenantId, groupId] : [tenantId, tenantId, tenantId]))
         .all<{student_id: number; group_id: number; sg_fee: number | null; student_fee: number | null; group_fee: number}>();
 
       let createdCount = 0;
@@ -2390,8 +3772,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const insertStmts: D1PreparedStatement[] = [];
       for (const e of enrollmentsRes.results) {
         const exists = await db
-          .prepare('SELECT id FROM monthly_fees WHERE student_id = ? AND group_id = ? AND billing_month = ?')
-          .bind(e.student_id, e.group_id, billingMonth)
+          .prepare('SELECT id FROM monthly_fees WHERE tenant_id = ? AND student_id = ? AND group_id = ? AND billing_month = ?')
+          .bind(tenantId, e.student_id, e.group_id, billingMonth)
           .first();
         if (exists) {
           skippedCount++;
@@ -2402,15 +3784,16 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         insertStmts.push(
           db
             .prepare(
-              `INSERT INTO monthly_fees (student_id, group_id, billing_month, base_amount, discount_amount, final_amount, paid_amount, remaining_amount, is_exempt, status)
-               VALUES (?, ?, ?, ?, 0, ?, 0, ?, 0, ?)`
+              `INSERT INTO monthly_fees (tenant_id, student_id, group_id, billing_month, base_amount, discount_amount, final_amount, paid_amount, remaining_amount, is_exempt, status)
+               VALUES (?, ?, ?, ?, ?, 0, ?, 0, ?, 0, ?)`
             )
-            .bind(e.student_id, e.group_id, billingMonth, baseAmount, calc.final_amount, calc.remaining_amount, calc.status)
+            .bind(tenantId, e.student_id, e.group_id, billingMonth, baseAmount, calc.final_amount, calc.remaining_amount, calc.status)
         );
         createdCount++;
       }
       if (insertStmts.length > 0) await db.batch(insertStmts);
       await writeAuditLog(db, {
+        tenantId,
         userId: user.id,
         action: 'GENERATE_MONTHLY_FEES',
         entityType: 'monthly_fees',
@@ -2429,8 +3812,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (!hasRole(user, ['admin', 'accountant'])) return json({error: 'غير مصرح.'}, 403);
       const feeId = Number(m[1]);
       const existing = await db
-        .prepare('SELECT * FROM monthly_fees WHERE id = ?')
-        .bind(feeId)
+        .prepare('SELECT * FROM monthly_fees WHERE id = ? AND tenant_id = ?')
+        .bind(feeId, tenantId)
         .first<{id: number; base_amount: number; discount_amount: number; paid_amount: number; is_exempt: number; notes: string}>();
       if (!existing) return json({error: 'سجل الاشتراك غير موجود.'}, 404);
       const body = await readJsonBody(request);
@@ -2443,11 +3826,12 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       await db
         .prepare(
           `UPDATE monthly_fees SET base_amount = ?, discount_amount = ?, final_amount = ?, remaining_amount = ?,
-            is_exempt = ?, status = ?, notes = ?, updated_at = datetime('now') WHERE id = ?`
+            is_exempt = ?, status = ?, notes = ?, updated_at = datetime('now') WHERE id = ? AND tenant_id = ?`
         )
-        .bind(baseAmount, discountAmount, calc.final_amount, calc.remaining_amount, isExempt, calc.status, notes, feeId)
+        .bind(baseAmount, discountAmount, calc.final_amount, calc.remaining_amount, isExempt, calc.status, notes, feeId, tenantId)
         .run();
       await writeAuditLog(db, {
+        tenantId,
         userId: user.id,
         action: 'UPDATE_MONTHLY_FEE',
         entityType: 'monthly_fees',
@@ -2459,7 +3843,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     }
 
     // =======================================================================
-    // 10. PAYMENTS & REVERSALS
+    // 10. PAYMENTS & REVERSALS (TENANT-SCOPED)
     // =======================================================================
     if (path === '/payments' && method === 'GET') {
       if (!hasRole(user, ['admin', 'accountant', 'teacher'])) return json({error: 'غير مصرح.'}, 403);
@@ -2473,8 +3857,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const paymentMethod = ['cash', 'bank_transfer', 'other'].includes(qMethod) ? qMethod : '';
       const statusFilter = url.searchParams.get('status') || 'all';
       const search = cleanText(url.searchParams.get('search'), 100);
-      const conditions: string[] = [];
-      const params: unknown[] = [];
+      const conditions: string[] = ['p.tenant_id = ?'];
+      const params: unknown[] = [tenantId, tenantId, tenantId, tenantId, tenantId, tenantId];
 
       if (billingMonth) {
         conditions.push('p.billing_month = ?');
@@ -2509,7 +3893,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         conditions.push('p.teacher_id = ?');
         params.push(user.teacher_id);
       }
-      const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+      const whereSql = `WHERE ${conditions.join(' AND ')}`;
       const rows = await db
         .prepare(
           `SELECT p.*, s.student_code, s.full_name as student_name, s.phone as student_phone,
@@ -2517,12 +3901,12 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
                   pr.reversal_number, pr.reason as reversal_reason, pr.created_at as reversed_at,
                   mf.final_amount as fee_final_amount, mf.paid_amount as fee_paid_amount, mf.remaining_amount as fee_remaining_amount
            FROM payments p
-           JOIN students s ON s.id = p.student_id
-           JOIN groups g ON g.id = p.group_id
-           JOIN teachers t ON t.id = p.teacher_id
+           JOIN students s ON s.id = p.student_id AND s.tenant_id = ?
+           JOIN groups g ON g.id = p.group_id AND g.tenant_id = ?
+           JOIN teachers t ON t.id = p.teacher_id AND t.tenant_id = ?
            LEFT JOIN users u ON u.id = p.recorded_by
-           LEFT JOIN payment_reversals pr ON pr.payment_id = p.id
-           LEFT JOIN monthly_fees mf ON mf.id = p.monthly_fee_id
+           LEFT JOIN payment_reversals pr ON pr.payment_id = p.id AND pr.tenant_id = ?
+           LEFT JOIN monthly_fees mf ON mf.id = p.monthly_fee_id AND mf.tenant_id = ?
            ${whereSql}
            ORDER BY p.created_at DESC LIMIT 300`
         )
@@ -2554,15 +3938,14 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (!studentId || !groupId) return json({error: 'يرجى اختيار الطالب والمجموعة.'}, 400);
       if (amount <= 0) return json({error: 'يجب أن يكون المبلغ المدفوع أكبر من صفر.'}, 400);
 
-      // Idempotency guard: prevent duplicate execution on double-click or network retry
       if (idempotencyKey) {
         const existingAudit = await db
           .prepare(
             `SELECT entity_id FROM audit_logs
-             WHERE action = 'RECORD_PAYMENT' AND details_json LIKE ?
+             WHERE tenant_id = ? AND action = 'RECORD_PAYMENT' AND details_json LIKE ?
              ORDER BY id DESC LIMIT 1`
           )
-          .bind(`%"idempotency_key":"${idempotencyKey}"%`)
+          .bind(tenantId, `%"idempotency_key":"${idempotencyKey}"%`)
           .first<{entity_id: string}>();
         if (existingAudit?.entity_id) {
           const existingPayment = await db
@@ -2571,14 +3954,14 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
                       g.name as group_name, t.full_name as teacher_name, u.full_name as recorded_by_name,
                       mf.final_amount as fee_final_amount, mf.paid_amount as fee_paid_amount, mf.remaining_amount as fee_remaining_amount
                FROM payments p
-               JOIN students s ON s.id = p.student_id
-               JOIN groups g ON g.id = p.group_id
-               JOIN teachers t ON t.id = p.teacher_id
+               JOIN students s ON s.id = p.student_id AND s.tenant_id = ?
+               JOIN groups g ON g.id = p.group_id AND g.tenant_id = ?
+               JOIN teachers t ON t.id = p.teacher_id AND t.tenant_id = ?
                LEFT JOIN users u ON u.id = p.recorded_by
-               LEFT JOIN monthly_fees mf ON mf.id = p.monthly_fee_id
-               WHERE p.id = ?`
+               LEFT JOIN monthly_fees mf ON mf.id = p.monthly_fee_id AND mf.tenant_id = ?
+               WHERE p.id = ? AND p.tenant_id = ?`
             )
-            .bind(Number(existingAudit.entity_id))
+            .bind(tenantId, tenantId, tenantId, tenantId, Number(existingAudit.entity_id), tenantId)
             .first();
           return json(
             {
@@ -2593,12 +3976,12 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
       const [student, group] = await Promise.all([
         db
-          .prepare('SELECT id, student_code, full_name, status, custom_monthly_fee FROM students WHERE id = ?')
-          .bind(studentId)
+          .prepare('SELECT id, student_code, full_name, status, custom_monthly_fee FROM students WHERE id = ? AND tenant_id = ?')
+          .bind(studentId, tenantId)
           .first<{id: number; student_code: string; full_name: string; status: string; custom_monthly_fee: number | null}>(),
         db
-          .prepare(`SELECT g.id, g.name, g.teacher_id, g.monthly_fee, t.full_name as teacher_name FROM groups g JOIN teachers t ON t.id = g.teacher_id WHERE g.id = ?`)
-          .bind(groupId)
+          .prepare(`SELECT g.id, g.name, g.teacher_id, g.monthly_fee, t.full_name as teacher_name FROM groups g JOIN teachers t ON t.id = g.teacher_id AND t.tenant_id = g.tenant_id WHERE g.id = ? AND g.tenant_id = ?`)
+          .bind(groupId, tenantId)
           .first<{id: number; name: string; teacher_id: number; monthly_fee: number; teacher_name: string}>(),
       ]);
       if (!student || !group) return json({error: 'الطالب أو المجموعة غير موجودة.'}, 404);
@@ -2606,7 +3989,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         return json({error: 'لا يمكن تسجيل دفعة لطالب مؤرشف أو مرفوض.'}, 400);
       }
 
-      const defaultFee = parsePositiveNumber(await getSetting(db, 'default_monthly_fee', '300'), 300);
+      const defaultFee = parsePositiveNumber(await getSetting(db, 'default_monthly_fee', '300', tenantId), 300);
       type FeeRow = {
         id: number;
         billing_month: string;
@@ -2620,12 +4003,12 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       };
       let feeRow = monthlyFeeIdParam
         ? await db
-            .prepare('SELECT * FROM monthly_fees WHERE id = ? AND student_id = ? AND group_id = ?')
-            .bind(monthlyFeeIdParam, studentId, groupId)
+            .prepare('SELECT * FROM monthly_fees WHERE id = ? AND tenant_id = ? AND student_id = ? AND group_id = ?')
+            .bind(monthlyFeeIdParam, tenantId, studentId, groupId)
             .first<FeeRow>()
         : await db
-            .prepare('SELECT * FROM monthly_fees WHERE student_id = ? AND group_id = ? AND billing_month = ?')
-            .bind(studentId, groupId, billingMonth)
+            .prepare('SELECT * FROM monthly_fees WHERE tenant_id = ? AND student_id = ? AND group_id = ? AND billing_month = ?')
+            .bind(tenantId, studentId, groupId, billingMonth)
             .first<FeeRow>();
 
       if (monthlyFeeIdParam && !feeRow) {
@@ -2634,8 +4017,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
       if (!feeRow) {
         const sgRow = await db
-          .prepare('SELECT custom_monthly_fee FROM student_groups WHERE student_id = ? AND group_id = ?')
-          .bind(studentId, groupId)
+          .prepare('SELECT custom_monthly_fee FROM student_groups WHERE tenant_id = ? AND student_id = ? AND group_id = ?')
+          .bind(tenantId, studentId, groupId)
           .first<{custom_monthly_fee: number | null}>();
         if (!sgRow) {
           return json({error: 'الطالب غير مسجل في هذه المجموعة الدراسية.'}, 400);
@@ -2644,12 +4027,12 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         const initCalc = recalculateMonthlyFeeStatus(baseAmount, 0, 0, 0);
         const mfIns = await db
           .prepare(
-            `INSERT INTO monthly_fees (student_id, group_id, billing_month, base_amount, discount_amount, final_amount, paid_amount, remaining_amount, is_exempt, status)
-             VALUES (?, ?, ?, ?, 0, ?, 0, ?, 0, ?)`
+            `INSERT INTO monthly_fees (tenant_id, student_id, group_id, billing_month, base_amount, discount_amount, final_amount, paid_amount, remaining_amount, is_exempt, status)
+             VALUES (?, ?, ?, ?, ?, 0, ?, 0, ?, 0, ?)`
           )
-          .bind(studentId, groupId, billingMonth, baseAmount, initCalc.final_amount, initCalc.remaining_amount, initCalc.status)
+          .bind(tenantId, studentId, groupId, billingMonth, baseAmount, initCalc.final_amount, initCalc.remaining_amount, initCalc.status)
           .run();
-        feeRow = await db.prepare('SELECT * FROM monthly_fees WHERE id = ?').bind(mfIns.meta.last_row_id).first<FeeRow>();
+        feeRow = await db.prepare('SELECT * FROM monthly_fees WHERE id = ? AND tenant_id = ?').bind(mfIns.meta.last_row_id, tenantId).first<FeeRow>();
       }
 
       if (!feeRow) return json({error: 'تعذر تجهيز سجل الاشتراك.'}, 500);
@@ -2666,19 +4049,19 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const calc = recalculateMonthlyFeeStatus(feeRow.base_amount, feeRow.discount_amount, newPaid, feeRow.is_exempt);
       const txnNumber = await nextD1Code(db, 'transaction');
 
-      // Atomic D1 batch with optimistic concurrency guard:
-      // If monthly_fees changed concurrently, the student_id subquery yields NULL and rolls back the entire batch.
       try {
         await db.batch([
           db
             .prepare(
-              `INSERT INTO payments (transaction_number, monthly_fee_id, student_id, group_id, teacher_id, billing_month, amount, payment_method, payment_date, notes, recorded_by)
-               VALUES (?, ?, (SELECT student_id FROM monthly_fees WHERE id = ? AND is_exempt = 0 AND paid_amount = ? AND remaining_amount >= ?), ?, ?, ?, ?, ?, ?, ?, ?)`
+              `INSERT INTO payments (tenant_id, transaction_number, monthly_fee_id, student_id, group_id, teacher_id, billing_month, amount, payment_method, payment_date, notes, recorded_by)
+               VALUES (?, ?, ?, (SELECT student_id FROM monthly_fees WHERE id = ? AND tenant_id = ? AND is_exempt = 0 AND paid_amount = ? AND remaining_amount >= ?), ?, ?, ?, ?, ?, ?, ?, ?)`
             )
             .bind(
+              tenantId,
               txnNumber,
               feeRow.id,
               feeRow.id,
+              tenantId,
               feeRow.paid_amount,
               amount,
               groupId,
@@ -2691,19 +4074,20 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
               user.id
             ),
           db
-            .prepare(`UPDATE monthly_fees SET paid_amount = ?, remaining_amount = ?, status = ?, updated_at = datetime('now') WHERE id = ? AND paid_amount = ?`)
-            .bind(newPaid, calc.remaining_amount, calc.status, feeRow.id, feeRow.paid_amount),
+            .prepare(`UPDATE monthly_fees SET paid_amount = ?, remaining_amount = ?, status = ?, updated_at = datetime('now') WHERE id = ? AND tenant_id = ? AND paid_amount = ?`)
+            .bind(newPaid, calc.remaining_amount, calc.status, feeRow.id, tenantId, feeRow.paid_amount),
         ]);
       } catch {
         return json({error: 'تم تعديل رصيد الفاتورة في نفس اللحظة، يرجى التحديث وإعادة المحاولة.'}, 409);
       }
 
       const insertedPayment = await db
-        .prepare('SELECT id, created_at FROM payments WHERE transaction_number = ?')
-        .bind(txnNumber)
+        .prepare('SELECT id, created_at FROM payments WHERE transaction_number = ? AND tenant_id = ?')
+        .bind(txnNumber, tenantId)
         .first<{id: number; created_at: string}>();
       const paymentId = insertedPayment?.id || 0;
       await writeAuditLog(db, {
+        tenantId,
         userId: user.id,
         action: 'RECORD_PAYMENT',
         entityType: 'payment',
@@ -2764,8 +4148,8 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
 
       const payment = await db
-        .prepare('SELECT * FROM payments WHERE id = ?')
-        .bind(paymentId)
+        .prepare('SELECT * FROM payments WHERE id = ? AND tenant_id = ?')
+        .bind(paymentId, tenantId)
         .first<{id: number; transaction_number: string; monthly_fee_id: number | null; amount: number; is_reversed: number}>();
       if (!payment) return json({error: 'المعاملة المالية غير موجودة.'}, 404);
       if (payment.is_reversed === 1) return json({error: 'تم عكس هذه المعاملة مسبقاً.'}, 400);
@@ -2773,29 +4157,30 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const revNum = await nextD1Code(db, 'reversal');
       const stmts: D1PreparedStatement[] = [
         db
-          .prepare(`INSERT INTO payment_reversals (payment_id, reversal_number, reason, reversed_amount, authorized_by) VALUES (?, ?, ?, ?, ?)`)
-          .bind(payment.id, revNum, reason, payment.amount, user.id),
-        db.prepare('UPDATE payments SET is_reversed = 1 WHERE id = ?').bind(payment.id),
+          .prepare(`INSERT INTO payment_reversals (tenant_id, payment_id, reversal_number, reason, reversed_amount, authorized_by) VALUES (?, ?, ?, ?, ?, ?)`)
+          .bind(tenantId, payment.id, revNum, reason, payment.amount, user.id),
+        db.prepare('UPDATE payments SET is_reversed = 1 WHERE id = ? AND tenant_id = ?').bind(payment.id, tenantId),
       ];
 
       if (payment.monthly_fee_id) {
         const feeRow = await db
-          .prepare('SELECT * FROM monthly_fees WHERE id = ?')
-          .bind(payment.monthly_fee_id)
+          .prepare('SELECT * FROM monthly_fees WHERE id = ? AND tenant_id = ?')
+          .bind(payment.monthly_fee_id, tenantId)
           .first<{id: number; base_amount: number; discount_amount: number; paid_amount: number; is_exempt: number}>();
         if (feeRow) {
           const newPaid = Math.max(0, Math.round((feeRow.paid_amount - payment.amount) * 100) / 100);
           const calc = recalculateMonthlyFeeStatus(feeRow.base_amount, feeRow.discount_amount, newPaid, feeRow.is_exempt);
           stmts.push(
             db
-              .prepare(`UPDATE monthly_fees SET paid_amount = ?, remaining_amount = ?, status = ?, updated_at = datetime('now') WHERE id = ?`)
-              .bind(newPaid, calc.remaining_amount, calc.status, feeRow.id)
+              .prepare(`UPDATE monthly_fees SET paid_amount = ?, remaining_amount = ?, status = ?, updated_at = datetime('now') WHERE id = ? AND tenant_id = ?`)
+              .bind(newPaid, calc.remaining_amount, calc.status, feeRow.id, tenantId)
           );
         }
       }
 
       await db.batch(stmts);
       await writeAuditLog(db, {
+        tenantId,
         userId: user.id,
         action: 'REVERSE_PAYMENT',
         entityType: 'payment',
@@ -2811,7 +4196,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     }
 
     // =======================================================================
-    // 11. FINANCIAL REPORTS
+    // 11. FINANCIAL REPORTS (TENANT-SCOPED)
     // =======================================================================
     if (path === '/reports/financial' && method === 'GET') {
       if (!hasRole(user, ['admin', 'accountant', 'teacher'])) return json({error: 'غير مصرح.'}, 403);
@@ -2824,16 +4209,16 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const teacherParams = isTeacher ? [user.teacher_id] : [];
 
       const [daily, todayRow, monthlyTotalRow, totalOutRow, allTimeOutRow, monthly, tRev, gRev, outBal, subSum] = await Promise.all([
-        db.prepare(`SELECT p.payment_date, COUNT(*) as tx_count, COALESCE(SUM(p.amount), 0) as total_amount FROM payments p WHERE p.is_reversed = 0 AND substr(p.payment_date, 1, 7) = ? ${teacherFilterSql} GROUP BY p.payment_date ORDER BY p.payment_date DESC`).bind(billingMonth, ...teacherParams).all(),
-        db.prepare(`SELECT COALESCE(SUM(p.amount), 0) as total FROM payments p WHERE p.is_reversed = 0 AND p.payment_date = ? ${teacherFilterSql}`).bind(date, ...teacherParams).first<{total: number}>(),
-        db.prepare(`SELECT COALESCE(SUM(p.amount), 0) as total FROM payments p WHERE p.is_reversed = 0 AND p.billing_month = ? ${teacherFilterSql}`).bind(billingMonth, ...teacherParams).first<{total: number}>(),
-        db.prepare(`SELECT COALESCE(SUM(mf.remaining_amount), 0) as total FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id WHERE mf.billing_month = ? AND mf.status IN ('unpaid', 'partial') ${isTeacher ? 'AND g.teacher_id = ?' : ''}`).bind(billingMonth, ...teacherParams).first<{total: number}>(),
-        db.prepare(`SELECT COALESCE(SUM(mf.remaining_amount), 0) as total FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id WHERE mf.status IN ('unpaid', 'partial') ${isTeacher ? 'AND g.teacher_id = ?' : ''}`).bind(...teacherParams).first<{total: number}>(),
-        db.prepare(`SELECT p.billing_month, COUNT(*) as tx_count, COALESCE(SUM(p.amount), 0) as total_amount FROM payments p WHERE p.is_reversed = 0 ${teacherFilterSql} GROUP BY p.billing_month ORDER BY p.billing_month DESC LIMIT 12`).bind(...teacherParams).all(),
-        db.prepare(`SELECT t.id, t.teacher_code, t.full_name as teacher_name, t.subject, COUNT(p.id) as tx_count, COALESCE(SUM(p.amount), 0) as collected_amount, (SELECT COALESCE(SUM(mf.remaining_amount), 0) FROM monthly_fees mf JOIN groups g2 ON g2.id = mf.group_id WHERE g2.teacher_id = t.id AND mf.billing_month = ? AND mf.status IN ('unpaid', 'partial')) as outstanding_amount FROM teachers t LEFT JOIN payments p ON p.teacher_id = t.id AND p.billing_month = ? AND p.is_reversed = 0 WHERE t.status = 'active' ${isTeacher ? 'AND t.id = ?' : ''} GROUP BY t.id ORDER BY collected_amount DESC`).bind(billingMonth, billingMonth, ...teacherParams).all(),
-        db.prepare(`SELECT g.id, g.name as group_name, t.full_name as teacher_name, g.monthly_fee, (SELECT COUNT(*) FROM student_groups sg WHERE sg.group_id = g.id AND sg.status = 'active') as student_count, COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.group_id = g.id AND p.billing_month = ? AND p.is_reversed = 0), 0) as collected_amount, COALESCE((SELECT SUM(mf.final_amount) FROM monthly_fees mf WHERE mf.group_id = g.id AND mf.billing_month = ?), 0) as billed_amount, COALESCE((SELECT SUM(mf.remaining_amount) FROM monthly_fees mf WHERE mf.group_id = g.id AND mf.billing_month = ? AND mf.status IN ('unpaid', 'partial')), 0) as outstanding_amount FROM groups g JOIN teachers t ON t.id = g.teacher_id WHERE g.status != 'archived' ${isTeacher ? 'AND g.teacher_id = ?' : ''} ORDER BY collected_amount DESC`).bind(billingMonth, billingMonth, billingMonth, ...teacherParams).all(),
-        db.prepare(`SELECT mf.id, mf.billing_month, mf.final_amount, mf.paid_amount, mf.remaining_amount, mf.status, s.id as student_id, s.student_code, s.full_name as student_name, s.phone, s.parent_phone, g.name as group_name, t.full_name as teacher_name FROM monthly_fees mf JOIN students s ON s.id = mf.student_id JOIN groups g ON g.id = mf.group_id JOIN teachers t ON t.id = g.teacher_id WHERE mf.remaining_amount > 0 AND mf.status IN ('unpaid', 'partial') ${isTeacher ? 'AND g.teacher_id = ?' : ''} ORDER BY mf.remaining_amount DESC, mf.billing_month DESC`).bind(...teacherParams).all(),
-        db.prepare(`SELECT mf.status, COUNT(*) as count, COUNT(DISTINCT mf.student_id) as student_count, COALESCE(SUM(mf.final_amount), 0) as total_billed, COALESCE(SUM(mf.paid_amount), 0) as total_paid, COALESCE(SUM(mf.remaining_amount), 0) as total_remaining FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id WHERE mf.billing_month = ? ${isTeacher ? 'AND g.teacher_id = ?' : ''} GROUP BY mf.status`).bind(billingMonth, ...teacherParams).all<{status: string; count: number; student_count: number; total_billed: number; total_paid: number; total_remaining: number}>(),
+        db.prepare(`SELECT p.payment_date, COUNT(*) as tx_count, COALESCE(SUM(p.amount), 0) as total_amount FROM payments p WHERE p.tenant_id = ? AND p.is_reversed = 0 AND substr(p.payment_date, 1, 7) = ? ${teacherFilterSql} GROUP BY p.payment_date ORDER BY p.payment_date DESC`).bind(tenantId, billingMonth, ...teacherParams).all(),
+        db.prepare(`SELECT COALESCE(SUM(p.amount), 0) as total FROM payments p WHERE p.tenant_id = ? AND p.is_reversed = 0 AND p.payment_date = ? ${teacherFilterSql}`).bind(tenantId, date, ...teacherParams).first<{total: number}>(),
+        db.prepare(`SELECT COALESCE(SUM(p.amount), 0) as total FROM payments p WHERE p.tenant_id = ? AND p.is_reversed = 0 AND p.billing_month = ? ${teacherFilterSql}`).bind(tenantId, billingMonth, ...teacherParams).first<{total: number}>(),
+        db.prepare(`SELECT COALESCE(SUM(mf.remaining_amount), 0) as total FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id AND g.tenant_id = ? WHERE mf.tenant_id = ? AND mf.billing_month = ? AND mf.status IN ('unpaid', 'partial') ${isTeacher ? 'AND g.teacher_id = ?' : ''}`).bind(tenantId, tenantId, billingMonth, ...teacherParams).first<{total: number}>(),
+        db.prepare(`SELECT COALESCE(SUM(mf.remaining_amount), 0) as total FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id AND g.tenant_id = ? WHERE mf.tenant_id = ? AND mf.status IN ('unpaid', 'partial') ${isTeacher ? 'AND g.teacher_id = ?' : ''}`).bind(tenantId, tenantId, ...teacherParams).first<{total: number}>(),
+        db.prepare(`SELECT p.billing_month, COUNT(*) as tx_count, COALESCE(SUM(p.amount), 0) as total_amount FROM payments p WHERE p.tenant_id = ? AND p.is_reversed = 0 ${teacherFilterSql} GROUP BY p.billing_month ORDER BY p.billing_month DESC LIMIT 12`).bind(tenantId, ...teacherParams).all(),
+        db.prepare(`SELECT t.id, t.teacher_code, t.full_name as teacher_name, t.subject, COUNT(p.id) as tx_count, COALESCE(SUM(p.amount), 0) as collected_amount, (SELECT COALESCE(SUM(mf.remaining_amount), 0) FROM monthly_fees mf JOIN groups g2 ON g2.id = mf.group_id AND g2.tenant_id = t.tenant_id WHERE mf.tenant_id = t.tenant_id AND g2.teacher_id = t.id AND mf.billing_month = ? AND mf.status IN ('unpaid', 'partial')) as outstanding_amount FROM teachers t LEFT JOIN payments p ON p.teacher_id = t.id AND p.tenant_id = t.tenant_id AND p.billing_month = ? AND p.is_reversed = 0 WHERE t.tenant_id = ? AND t.status = 'active' ${isTeacher ? 'AND t.id = ?' : ''} GROUP BY t.id ORDER BY collected_amount DESC`).bind(billingMonth, billingMonth, tenantId, ...teacherParams).all(),
+        db.prepare(`SELECT g.id, g.name as group_name, t.full_name as teacher_name, g.monthly_fee, (SELECT COUNT(*) FROM student_groups sg WHERE sg.group_id = g.id AND sg.tenant_id = g.tenant_id AND sg.status = 'active') as student_count, COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.group_id = g.id AND p.tenant_id = g.tenant_id AND p.billing_month = ? AND p.is_reversed = 0), 0) as collected_amount, COALESCE((SELECT SUM(mf.final_amount) FROM monthly_fees mf WHERE mf.group_id = g.id AND mf.tenant_id = g.tenant_id AND mf.billing_month = ?), 0) as billed_amount, COALESCE((SELECT SUM(mf.remaining_amount) FROM monthly_fees mf WHERE mf.group_id = g.id AND mf.tenant_id = g.tenant_id AND mf.billing_month = ? AND mf.status IN ('unpaid', 'partial')), 0) as outstanding_amount FROM groups g JOIN teachers t ON t.id = g.teacher_id AND t.tenant_id = g.tenant_id WHERE g.tenant_id = ? AND g.status != 'archived' ${isTeacher ? 'AND g.teacher_id = ?' : ''} ORDER BY collected_amount DESC`).bind(billingMonth, billingMonth, billingMonth, tenantId, ...teacherParams).all(),
+        db.prepare(`SELECT mf.id, mf.billing_month, mf.final_amount, mf.paid_amount, mf.remaining_amount, mf.status, s.id as student_id, s.student_code, s.full_name as student_name, s.phone, s.parent_phone, g.name as group_name, t.full_name as teacher_name FROM monthly_fees mf JOIN students s ON s.id = mf.student_id AND s.tenant_id = ? JOIN groups g ON g.id = mf.group_id AND g.tenant_id = ? JOIN teachers t ON t.id = g.teacher_id AND t.tenant_id = ? WHERE mf.tenant_id = ? AND mf.remaining_amount > 0 AND mf.status IN ('unpaid', 'partial') ${isTeacher ? 'AND g.teacher_id = ?' : ''} ORDER BY mf.remaining_amount DESC, mf.billing_month DESC`).bind(tenantId, tenantId, tenantId, tenantId, ...teacherParams).all(),
+        db.prepare(`SELECT mf.status, COUNT(*) as count, COUNT(DISTINCT mf.student_id) as student_count, COALESCE(SUM(mf.final_amount), 0) as total_billed, COALESCE(SUM(mf.paid_amount), 0) as total_paid, COALESCE(SUM(mf.remaining_amount), 0) as total_remaining FROM monthly_fees mf JOIN groups g ON g.id = mf.group_id AND g.tenant_id = ? WHERE mf.tenant_id = ? AND mf.billing_month = ? ${isTeacher ? 'AND g.teacher_id = ?' : ''} GROUP BY mf.status`).bind(tenantId, tenantId, billingMonth, ...teacherParams).all<{status: string; count: number; student_count: number; total_billed: number; total_paid: number; total_remaining: number}>(),
       ]);
 
       const subRows = subSum.results;
@@ -2868,28 +4253,30 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         const ownsStudent = await db
           .prepare(
             `SELECT 1 as ok FROM student_groups sg
-             JOIN groups g ON g.id = sg.group_id
-             WHERE sg.student_id = ? AND g.teacher_id = ? LIMIT 1`
+             JOIN groups g ON g.id = sg.group_id AND g.tenant_id = ?
+             WHERE sg.tenant_id = ? AND sg.student_id = ? AND g.teacher_id = ? LIMIT 1`
           )
-          .bind(studentId, user.teacher_id)
+          .bind(tenantId, tenantId, studentId, user.teacher_id)
           .first();
         if (!ownsStudent) return json({error: 'غير مصرح لك بالاطلاع على كشف حساب هذا الطالب.'}, 403);
       }
-      const detail = await getStudentFullDetails(db, studentId);
+      const detail = await getStudentFullDetails(db, studentId, tenantId);
       if (!detail) return json({error: 'الطالب غير موجود.'}, 404);
       return json(detail);
     }
 
     // =======================================================================
-    // 12. USERS, AUDIT LOGS & SETTINGS
+    // 12. USERS, AUDIT LOGS & SETTINGS (TENANT-SCOPED)
     // =======================================================================
     if (path === '/users' && method === 'GET') {
       if (!hasRole(user, ['admin'])) return json({error: 'غير مصرح.'}, 403);
       const rows = await db
         .prepare(
           `SELECT u.id, u.username, u.full_name, u.phone, u.role, u.teacher_id, u.student_id, u.status, u.created_at, t.full_name as teacher_name
-           FROM users u LEFT JOIN teachers t ON t.id = u.teacher_id WHERE u.role != 'student' ORDER BY u.id ASC`
+           FROM users u LEFT JOIN teachers t ON t.id = u.teacher_id AND t.tenant_id = u.tenant_id
+           WHERE u.tenant_id = ? AND u.role != 'student' ORDER BY u.id ASC`
         )
+        .bind(tenantId)
         .all();
       return json({users: rows.results});
     }
@@ -2904,6 +4291,9 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const role = String(body.role || '');
       const teacherId = body.teacher_id ? Number(body.teacher_id) : null;
 
+      if (role === 'admin' && !user.is_super_admin) {
+        return json({error: 'إنشاء حسابات مديري المؤسسات متاح لصاحب المنصة (Super Admin) فقط.'}, 403);
+      }
       if (!['admin', 'teacher', 'accountant', 'attendance_operator'].includes(role)) {
         return json({error: 'دور المستخدم غير صالح.'}, 400);
       }
@@ -2913,15 +4303,20 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (fullName.length < 3 || password.length < 6) {
         return json({error: 'يرجى إدخال الاسم الكامل وكلمة مرور لا تقل عن 6 أحرف.'}, 400);
       }
+      if (role === 'teacher' && teacherId) {
+        const tOk = await db.prepare('SELECT id FROM teachers WHERE id = ? AND tenant_id = ?').bind(teacherId, tenantId).first();
+        if (!tOk) return json({error: 'المعلم المحدد غير تابع لهذه المؤسسة.'}, 400);
+      }
       if (await db.prepare('SELECT id FROM users WHERE LOWER(username) = ?').bind(username).first()) {
         return json({error: 'اسم المستخدم مستخدم بالفعل.'}, 409);
       }
       const passHash = await hashPasswordWeb(password);
       const ins = await db
-        .prepare(`INSERT INTO users (username, full_name, phone, password_hash, role, teacher_id, status) VALUES (?, ?, ?, ?, ?, ?, 'active')`)
-        .bind(username, fullName, phone, passHash, role, role === 'teacher' ? teacherId : null)
+        .prepare(`INSERT INTO users (tenant_id, username, full_name, phone, password_hash, role, teacher_id, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'active')`)
+        .bind(tenantId, username, fullName, phone, passHash, role, role === 'teacher' ? teacherId : null)
         .run();
       await writeAuditLog(db, {
+        tenantId,
         userId: user.id,
         action: 'CREATE_STAFF_USER',
         entityType: 'user',
@@ -2936,10 +4331,18 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (!hasRole(user, ['admin'])) return json({error: 'غير مصرح.'}, 403);
       const userId = Number(m[1]);
       const targetUser = await db
-        .prepare(`SELECT id, username, full_name, role, status FROM users WHERE id = ? AND role != 'student' LIMIT 1`)
-        .bind(userId)
+        .prepare(`SELECT id, username, full_name, role, status FROM users WHERE id = ? AND tenant_id = ? AND role != 'student' LIMIT 1`)
+        .bind(userId, tenantId)
         .first<{id: number; username: string; full_name: string; role: string; status: string}>();
       if (!targetUser) return json({error: 'المستخدم غير موجود.'}, 404);
+
+      if (!user.is_super_admin) {
+        const isTargetSuper = await db
+          .prepare('SELECT 1 FROM platform_admins WHERE user_id = ? AND is_active = 1')
+          .bind(userId)
+          .first();
+        if (isTargetSuper) return json({error: 'لا يمكنك تعديل حساب صاحب المنصة.'}, 403);
+      }
 
       const body = await readJsonBody(request);
       const status =
@@ -2958,21 +4361,22 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
 
       const stmts: D1PreparedStatement[] = [
-        db.prepare(`UPDATE users SET status = ?, updated_at = datetime('now') WHERE id = ?`).bind(status, userId),
+        db.prepare(`UPDATE users SET status = ?, updated_at = datetime('now') WHERE id = ? AND tenant_id = ?`).bind(status, userId, tenantId),
       ];
       const passwordResetDone = newPassword.length >= 6;
       if (passwordResetDone) {
         const passHash = await hashPasswordWeb(newPassword);
         stmts.push(
-          db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).bind(passHash, userId),
-          db.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(userId)
+          db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ? AND tenant_id = ?`).bind(passHash, userId, tenantId),
+          db.prepare(`DELETE FROM sessions WHERE user_id = ? AND tenant_id = ?`).bind(userId, tenantId)
         );
       } else if (status === 'inactive') {
-        stmts.push(db.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(userId));
+        stmts.push(db.prepare(`DELETE FROM sessions WHERE user_id = ? AND tenant_id = ?`).bind(userId, tenantId));
       }
       await db.batch(stmts);
 
       await writeAuditLog(db, {
+        tenantId,
         userId: user.id,
         action: passwordResetDone ? 'ADMIN_RESET_USER_PASSWORD' : 'UPDATE_STAFF_USER',
         entityType: 'user',
@@ -3005,18 +4409,27 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       }
 
       const targetUser = await db
-        .prepare(`SELECT id, username, full_name, role, status FROM users WHERE id = ? AND role != 'student' LIMIT 1`)
-        .bind(userId)
+        .prepare(`SELECT id, username, full_name, role, status FROM users WHERE id = ? AND tenant_id = ? AND role != 'student' LIMIT 1`)
+        .bind(userId, tenantId)
         .first<{id: number; username: string; full_name: string; role: string; status: string}>();
       if (!targetUser) return json({error: 'المستخدم غير موجود.'}, 404);
 
+      if (!user.is_super_admin) {
+        const isTargetSuper = await db
+          .prepare('SELECT 1 FROM platform_admins WHERE user_id = ? AND is_active = 1')
+          .bind(userId)
+          .first();
+        if (isTargetSuper) return json({error: 'لا يمكنك إعادة تعيين كلمة مرور صاحب المنصة.'}, 403);
+      }
+
       const passHash = await hashPasswordWeb(newPassword);
       await db.batch([
-        db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).bind(passHash, userId),
-        db.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(userId),
+        db.prepare(`UPDATE users SET password_hash = ?, updated_at = datetime('now') WHERE id = ? AND tenant_id = ?`).bind(passHash, userId, tenantId),
+        db.prepare(`DELETE FROM sessions WHERE user_id = ? AND tenant_id = ?`).bind(userId, tenantId),
       ]);
 
       await writeAuditLog(db, {
+        tenantId,
         userId: user.id,
         action: 'ADMIN_RESET_USER_PASSWORD',
         entityType: 'user',
@@ -3041,18 +4454,24 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const rows = await db
         .prepare(
           `SELECT a.*, u.full_name as user_name, u.username, u.role
-           FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id ORDER BY a.created_at DESC LIMIT 150`
+           FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id
+           WHERE a.tenant_id = ?
+           ORDER BY a.created_at DESC LIMIT 150`
         )
+        .bind(tenantId)
         .all();
       return json({logs: rows.results});
     }
 
     if (path === '/settings' && method === 'GET') {
       if (!hasRole(user, ['admin', 'accountant'])) return json({error: 'غير مصرح.'}, 403);
-      const rows = await db.prepare('SELECT key, value FROM settings').all<{key: string; value: string}>();
+      const rows = await db
+        .prepare('SELECT key, value FROM tenant_settings WHERE tenant_id = ?')
+        .bind(tenantId)
+        .all<{key: string; value: string}>();
       const settings: Record<string, string> = {};
       for (const r of rows.results) settings[r.key] = r.value;
-      return json({settings});
+      return json({settings, tenantSlug: user.tenant_slug});
     }
 
     if (path === '/settings' && method === 'PUT') {
@@ -3074,10 +4493,17 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           : rawBody;
       for (const k of allowedKeys) {
         if (body[k] !== undefined) {
-          await setSetting(db, k, cleanText(String(body[k]), 300));
+          await setSetting(db, k, cleanText(String(body[k]), 300), tenantId);
         }
       }
+      if (body.center_name !== undefined && cleanText(String(body.center_name), 140).length >= 2) {
+        await db
+          .prepare(`UPDATE tenants SET name = ?, updated_at = datetime('now') WHERE id = ?`)
+          .bind(cleanText(String(body.center_name), 140), tenantId)
+          .run();
+      }
       await writeAuditLog(db, {
+        tenantId,
         userId: user.id,
         action: 'UPDATE_SETTINGS',
         entityType: 'settings',
@@ -3091,20 +4517,22 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (!hasRole(user, ['admin'])) return json({error: 'غير مصرح.'}, 403);
       const [settings, teachers, groups, students, student_groups, student_registration_requests, attendance, monthly_fees, payments, payment_reversals] =
         await Promise.all([
-          db.prepare('SELECT * FROM settings').all(),
-          db.prepare('SELECT * FROM teachers').all(),
-          db.prepare('SELECT * FROM groups').all(),
-          db.prepare('SELECT * FROM students').all(),
-          db.prepare('SELECT * FROM student_groups').all(),
-          db.prepare('SELECT * FROM student_registration_requests').all(),
-          db.prepare('SELECT * FROM attendance').all(),
-          db.prepare('SELECT * FROM monthly_fees').all(),
-          db.prepare('SELECT * FROM payments').all(),
-          db.prepare('SELECT * FROM payment_reversals').all(),
+          db.prepare('SELECT * FROM tenant_settings WHERE tenant_id = ?').bind(tenantId).all(),
+          db.prepare('SELECT * FROM teachers WHERE tenant_id = ?').bind(tenantId).all(),
+          db.prepare('SELECT * FROM groups WHERE tenant_id = ?').bind(tenantId).all(),
+          db.prepare('SELECT * FROM students WHERE tenant_id = ?').bind(tenantId).all(),
+          db.prepare('SELECT * FROM student_groups WHERE tenant_id = ?').bind(tenantId).all(),
+          db.prepare('SELECT * FROM student_registration_requests WHERE tenant_id = ?').bind(tenantId).all(),
+          db.prepare('SELECT * FROM attendance WHERE tenant_id = ?').bind(tenantId).all(),
+          db.prepare('SELECT * FROM monthly_fees WHERE tenant_id = ?').bind(tenantId).all(),
+          db.prepare('SELECT * FROM payments WHERE tenant_id = ?').bind(tenantId).all(),
+          db.prepare('SELECT * FROM payment_reversals WHERE tenant_id = ?').bind(tenantId).all(),
         ]);
-      await writeAuditLog(db, {userId: user.id, action: 'EXPORT_BACKUP', entityType: 'system', ipAddress: ip});
+      await writeAuditLog(db, {tenantId, userId: user.id, action: 'EXPORT_BACKUP', entityType: 'system', ipAddress: ip});
       return json({
         exported_at: new Date().toISOString(),
+        tenant_id: tenantId,
+        tenant_name: user.tenant_name,
         tables: {
           settings: settings.results,
           teachers: teachers.results,
@@ -3122,6 +4550,10 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
 
     return json({error: 'المسار المطلوب غير موجود.'}, 404);
   } catch (err: unknown) {
-    return json({error: err instanceof Error ? err.message : 'خطأ في الخادم.'}, 500);
+    const msg = err instanceof Error ? err.message : 'خطأ في الخادم.';
+    if (/UNIQUE constraint failed/i.test(msg)) {
+      return json({error: 'القيمة المدخلة مستخدمة مسبقاً (رقم هاتف أو اسم مستخدم مكرر).'}, 409);
+    }
+    return json({error: msg}, 500);
   }
 };

@@ -1,5 +1,23 @@
 export type UserRole = 'admin' | 'teacher' | 'accountant' | 'attendance_operator' | 'student';
 
+export interface TenantSubscriptionSummary {
+  id: number | null;
+  tenant_id: number;
+  plan_name: string;
+  status: 'trial' | 'active' | 'expired' | 'suspended';
+  effective_status: 'trial' | 'active' | 'expired' | 'suspended';
+  monthly_price: number;
+  currency: string;
+  trial_ends_at: string | null;
+  current_period_start: string | null;
+  current_period_end: string | null;
+  days_remaining: number;
+  is_expiring_soon: boolean;
+  is_blocked: boolean;
+  tenant_status: 'active' | 'suspended';
+  renewal_instructions: string;
+}
+
 export interface AuthUser {
   id: number;
   username: string;
@@ -9,7 +27,124 @@ export interface AuthUser {
   teacher_id: number | null;
   student_id: number | null;
   status: string;
+  tenant_id: number;
+  tenant_name: string;
+  tenant_slug: string;
+  tenant_status: 'active' | 'suspended';
+  is_super_admin: boolean;
+  subscription?: TenantSubscriptionSummary;
 }
+
+export interface TenantInfo {
+  id: number;
+  name: string;
+  slug: string;
+  phone: string;
+  email: string;
+  address: string;
+  status: 'active' | 'suspended';
+  created_at: string;
+  updated_at?: string;
+}
+
+export interface TenantListItem extends TenantInfo {
+  user_count: number;
+  student_count: number;
+  teacher_count: number;
+  group_count: number;
+  admin_name: string | null;
+  admin_username: string | null;
+  subscription: TenantSubscriptionSummary;
+}
+
+export interface SubscriptionPaymentRecord {
+  id: number;
+  tenant_id: number;
+  tenant_name?: string;
+  tenant_slug?: string;
+  subscription_id: number | null;
+  amount: number;
+  currency: string;
+  payment_method: string;
+  payment_date: string;
+  period_months: number;
+  reference_note: string;
+  status: 'pending_review' | 'approved' | 'rejected';
+  rejection_reason: string;
+  submitted_by_name?: string | null;
+  reviewed_by_name?: string | null;
+  reviewed_at?: string | null;
+  created_at: string;
+}
+
+export interface PlatformOverviewResponse {
+  kpis: {
+    totalTenants: number;
+    activeTenants: number;
+    trialTenants: number;
+    expiredTenants: number;
+    suspendedTenants: number;
+    totalUsers: number;
+    totalStudents: number;
+    totalRevenue: number;
+    pendingPaymentsCount: number;
+  };
+  pricing: {
+    default_monthly_price: number;
+    trial_days: number;
+    expiry_warning_days: number;
+    currency: string;
+    renewal_instructions: string;
+  };
+  expiringSoonTenants: Array<{
+    id: number;
+    name: string;
+    slug: string;
+    phone: string;
+    effective_status: 'trial' | 'active' | 'expired' | 'suspended';
+    days_remaining: number;
+    current_period_end: string | null;
+  }>;
+  pendingPayments: SubscriptionPaymentRecord[];
+}
+
+export const TENANT_SUB_STATUS_META: Record<
+  'trial' | 'active' | 'expired' | 'suspended',
+  {label: string; textClass: string; borderClass: string; bgClass: string}
+> = {
+  trial: {
+    label: 'فترة تجريبية',
+    textClass: 'text-sky-300',
+    borderClass: 'border-sky-500/35',
+    bgClass: 'bg-sky-950/35',
+  },
+  active: {
+    label: 'نشط',
+    textClass: 'text-emerald-300',
+    borderClass: 'border-emerald-500/35',
+    bgClass: 'bg-emerald-950/35',
+  },
+  expired: {
+    label: 'منتهي الاشتراك',
+    textClass: 'text-rose-300',
+    borderClass: 'border-rose-500/40',
+    bgClass: 'bg-rose-950/35',
+  },
+  suspended: {
+    label: 'موقوف',
+    textClass: 'text-amber-300',
+    borderClass: 'border-amber-500/40',
+    bgClass: 'bg-amber-950/35',
+  },
+};
+
+export const RENEWAL_PAYMENT_METHOD_LABELS: Record<string, string> = {
+  vodafone_cash: 'فودافون كاش / محفظة إلكترونية',
+  instapay: 'إنستاباي (InstaPay)',
+  bank_transfer: 'تحويل بنكي',
+  cash: 'دفع نقدي مباشر',
+  other: 'طريقة أخرى',
+};
 
 export interface StudentGroupLink {
   group_id: number;

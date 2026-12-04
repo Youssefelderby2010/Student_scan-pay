@@ -29,6 +29,7 @@ import {
 } from '../types';
 
 export type NavSection =
+  | 'super_admin'
   | 'dashboard'
   | 'registrations'
   | 'students'
@@ -40,6 +41,7 @@ export type NavSection =
   | 'subscriptions'
   | 'payments'
   | 'reports'
+  | 'tenant_subscription'
   | 'settings';
 
 interface MonthlyTrendPoint {
@@ -147,7 +149,10 @@ export const DashboardModule: React.FC<Props> = ({
   const [copied, setCopied] = useState(false);
   const [activeTrendIdx, setActiveTrendIdx] = useState<number | null>(null);
 
-  const registrationUrl = `${window.location.origin}/register`;
+  const registrationUrl =
+    user.tenant_slug && user.tenant_slug !== 'default'
+      ? `${window.location.origin}/register?tenant=${encodeURIComponent(user.tenant_slug)}`
+      : `${window.location.origin}/register`;
 
   const loadData = (isManualRefresh = false) => {
     if (isManualRefresh) setRefreshing(true);

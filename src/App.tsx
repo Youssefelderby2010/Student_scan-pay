@@ -1,7 +1,9 @@
 import {
+  AlertTriangle,
   BarChart3,
   Bell,
   BookOpen,
+  Building2,
   CalendarCheck,
   CreditCard,
   GraduationCap,
@@ -12,6 +14,8 @@ import {
   Receipt,
   ScanLine,
   Settings,
+  ShieldAlert,
+  ShieldCheck,
   UserPlus,
   Users,
   X,
@@ -31,22 +35,26 @@ import {SettingsModule} from './modules/SettingsModule';
 import {StudentsModule} from './modules/StudentsModule';
 import {SubscriptionCollectionModule} from './modules/SubscriptionCollectionModule';
 import {SubscriptionsModule} from './modules/SubscriptionsModule';
+import {SuperAdminModule} from './modules/SuperAdminModule';
 import {TeachersModule} from './modules/TeachersModule';
+import {TenantSubscriptionModule} from './modules/TenantSubscriptionModule';
 import {LoginPage} from './pages/LoginPage';
 import {PublicRegisterPage} from './pages/PublicRegisterPage';
 import {StudentPortalPage} from './pages/StudentPortalPage';
-import type {AuthUser, MonthlyFeeRecord, NotificationRecord, UserRole} from './types';
+import type {AuthUser, MonthlyFeeRecord, NotificationRecord, TenantSubscriptionSummary, UserRole} from './types';
 import {ROLE_LABELS, formatTimeArabic} from './types';
 
 interface NavItem {
   id: NavSection;
   label: string;
-  group: 'main' | 'academic' | 'finance';
+  group: 'platform' | 'main' | 'academic' | 'finance';
   icon: React.FC<{className?: string}>;
   roles: UserRole[];
+  superAdminOnly?: boolean;
 }
 
 const NAV_ITEMS: NavItem[] = [
+  {id: 'super_admin', label: 'إدارة المنصة (Super Admin)', group: 'platform', icon: ShieldCheck, roles: ['admin'], superAdminOnly: true},
   {id: 'dashboard', label: 'لوحة التحكم', group: 'main', icon: LayoutDashboard, roles: ['admin', 'teacher', 'accountant', 'attendance_operator']},
   {id: 'registrations', label: 'طلبات التسجيل', group: 'main', icon: UserPlus, roles: ['admin']},
   {id: 'students', label: 'الطلاب', group: 'main', icon: Users, roles: ['admin', 'teacher', 'accountant']},
@@ -58,10 +66,12 @@ const NAV_ITEMS: NavItem[] = [
   {id: 'subscriptions', label: 'الاشتراكات الشهرية', group: 'finance', icon: Receipt, roles: ['admin', 'accountant', 'teacher']},
   {id: 'payments', label: 'المدفوعات', group: 'finance', icon: CreditCard, roles: ['admin', 'accountant', 'teacher']},
   {id: 'reports', label: 'التقارير المالية', group: 'finance', icon: BarChart3, roles: ['admin', 'accountant', 'teacher']},
+  {id: 'tenant_subscription', label: 'اشتراك المؤسسة', group: 'finance', icon: Building2, roles: ['admin']},
   {id: 'settings', label: 'الإعدادات', group: 'finance', icon: Settings, roles: ['admin']},
 ];
 
-const NAV_GROUP_LABELS: Record<'main' | 'academic' | 'finance', string> = {
+const NAV_GROUP_LABELS: Record<'platform' | 'main' | 'academic' | 'finance', string> = {
+  platform: 'إدارة المنصة (SaaS)',
   main: 'الأساسية والطلاب',
   academic: 'الحضور والأكاديمية',
   finance: 'المالية والإدارة',
@@ -150,16 +160,38 @@ export default function App() {
 
   useEffect(() => {
     if (user && user.role !== 'student') {
+      if (user.tenant_name) {
+        setCenterName(normalizeBrandName(user.tenant_name));
+      }
       loadNotifications();
-      loadSettingsSummary();
-      const firstAllowed = NAV_ITEMS.find((n) => n.roles.includes(user.role));
-      if (firstAllowed) setActiveSection(firstAllowed.id);
+      if (!user.subscription?.is_blocked) {
+        loadSettingsSummary();
+      }
+      if (user.subscription?.is_blocked && user.role === 'admin' && !user.is_super_admin) {
+        setActiveSection('tenant_subscription');
+      } else {
+        const firstAllowed = NAV_ITEMS.find(
+          (n) =>
+            n.roles.includes(user.role) &&
+            (!n.superAdminOnly || user.is_super_admin) &&
+            n.id !== 'super_admin'
+        );
+        if (firstAllowed) setActiveSection(firstAllowed.id);
+      }
     }
-  }, [user]);
+  }, [user?.id]);
 
-  const navigateRoute = (mode: 'app' | 'register') => {
-    const targetPath = mode === 'register' ? '/register' : '/';
-    if (window.location.pathname !== targetPath) {
+  const handleSubscriptionRefreshed = (sub: TenantSubscriptionSummary) => {
+    setUser((prev) => (prev ? {...prev, subscription: sub} : prev));
+  };
+
+  const navigateRoute = (mode: 'app' | 'register', tenantSlug?: string) => {
+    const slugQuery =
+      mode === 'register' && tenantSlug && tenantSlug !== 'default'
+        ? `?tenant=${encodeURIComponent(tenantSlug)}`
+        : '';
+    const targetPath = mode === 'register' ? `/register${slugQuery}` : '/';
+    if (`${window.location.pathname}${window.location.search}` !== targetPath) {
       window.history.pushState({}, '', targetPath);
     }
     setRouteMode(mode);
@@ -181,12 +213,14 @@ export default function App() {
 
   const allowedNavItems = useMemo(() => {
     if (!user) return [];
-    return NAV_ITEMS.filter((item) => item.roles.includes(user.role));
+    return NAV_ITEMS.filter(
+      (item) => item.roles.includes(user.role) && (!item.superAdminOnly || user.is_super_admin)
+    );
   }, [user]);
 
   const groupedNav = useMemo(() => {
-    const groups: Array<{key: 'main' | 'academic' | 'finance'; label: string; items: NavItem[]}> = [];
-    for (const key of ['main', 'academic', 'finance'] as const) {
+    const groups: Array<{key: 'platform' | 'main' | 'academic' | 'finance'; label: string; items: NavItem[]}> = [];
+    for (const key of ['platform', 'main', 'academic', 'finance'] as const) {
       const items = allowedNavItems.filter((item) => item.group === key);
       if (items.length > 0) {
         groups.push({key, label: NAV_GROUP_LABELS[key], items});
@@ -480,6 +514,8 @@ export default function App() {
                                 setActiveSection('registrations');
                               } else if (n.type === 'password_reset' && user.role === 'admin') {
                                 setActiveSection(n.related_entity === 'student' ? 'students' : 'settings');
+                              } else if (n.type === 'subscription_renewal') {
+                                setActiveSection(user.is_super_admin ? 'super_admin' : 'tenant_subscription');
                               }
                               apiRequest(`/api/notifications/${n.id}/read`, {method: 'PATCH'}).catch(() => {});
                               setNotifications((prev) =>
@@ -522,67 +558,129 @@ export default function App() {
         </header>
 
         {/* Active Module Viewport */}
-        <main className="flex-1 p-3.5 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
-          {activeSection === 'dashboard' && (
-            <DashboardModule
-              user={user}
-              currencyLabel={currencyLabel}
-              onNavigate={handleSelectSection}
-              onOpenPublicRegister={() => navigateRoute('register')}
-            />
+        <main className="flex-1 p-3.5 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto space-y-5">
+          {/* Subscription Expiry Warning Banner */}
+          {user.subscription?.is_expiring_soon && !user.subscription?.is_blocked && activeSection !== 'super_admin' && (
+            <div className="no-print rounded-2xl border border-amber-500/40 bg-amber-950/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm">
+              <div className="flex items-center gap-2.5 text-amber-200">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>
+                  تنبيه: يتبقى <strong className="font-mono-num">{user.subscription.days_remaining}</strong> يوم على انتهاء اشتراك مؤسسة <strong>{user.tenant_name}</strong>.
+                </span>
+              </div>
+              {user.role === 'admin' && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectSection('tenant_subscription')}
+                  className="rounded-lg bg-amber-500/20 border border-amber-400/40 px-3 py-1.5 text-xs font-bold text-amber-200 hover:bg-amber-500/30"
+                >
+                  تجديد الاشتراك الآن
+                </button>
+              )}
+            </div>
           )}
-          {activeSection === 'registrations' && user.role === 'admin' && (
-            <RegistrationsModule currencyLabel={currencyLabel} onUpdated={loadNotifications} />
-          )}
-          {activeSection === 'students' && (
-            <StudentsModule user={user} centerName={centerName} currencyLabel={currencyLabel} />
-          )}
-          {activeSection === 'scanner' && <QrScannerModule currencyLabel={currencyLabel} />}
-          {activeSection === 'attendance' && <AttendanceModule />}
-          {activeSection === 'teachers' && (
-            <TeachersModule user={user} currencyLabel={currencyLabel} />
-          )}
-          {activeSection === 'groups' && <GroupsModule user={user} currencyLabel={currencyLabel} />}
-          {activeSection === 'collection' && (user.role === 'admin' || user.role === 'accountant') && (
-            <SubscriptionCollectionModule
-              user={user}
-              centerName={centerName}
-              currencyLabel={currencyLabel}
-              receiptFooter={receiptFooter}
-            />
-          )}
-          {activeSection === 'subscriptions' && (
-            <SubscriptionsModule
-              user={user}
-              currencyLabel={currencyLabel}
-              onQuickPay={(fee) => {
-                setPrefillFee(fee);
-                setActiveSection('payments');
-              }}
-            />
-          )}
-          {activeSection === 'payments' && (
-            <PaymentsModule
-              user={user}
-              centerName={centerName}
-              currencyLabel={currencyLabel}
-              receiptFooter={receiptFooter}
-              prefillFee={prefillFee}
-              onClearPrefill={() => setPrefillFee(null)}
-            />
-          )}
-          {activeSection === 'reports' && (
-            <ReportsModule
-              centerName={centerName}
-              currencyLabel={currencyLabel}
-              receiptFooter={receiptFooter}
-            />
-          )}
-          {activeSection === 'settings' && user.role === 'admin' && (
-            <SettingsModule
-              onSettingsUpdated={loadSettingsSummary}
-              onForceLogout={handleLogout}
-            />
+
+          {/* Super Admin Panel (always accessible to Super Admin) */}
+          {activeSection === 'super_admin' && user.is_super_admin ? (
+            <SuperAdminModule />
+          ) : activeSection === 'tenant_subscription' && user.role === 'admin' ? (
+            <TenantSubscriptionModule onSubscriptionRefreshed={handleSubscriptionRefreshed} />
+          ) : user.subscription?.is_blocked && !user.is_super_admin ? (
+            /* Subscription Expired / Suspended Operational Lockout Screen */
+            <div className="rounded-2xl border border-rose-500/40 bg-[#0F172E] p-8 sm:p-10 text-center max-w-2xl mx-auto my-6 space-y-4">
+              <div className="w-14 h-14 rounded-2xl bg-rose-950/50 border border-rose-500/40 flex items-center justify-center mx-auto">
+                <ShieldAlert className="w-7 h-7 text-rose-400" />
+              </div>
+              <h2 className="font-display text-xl sm:text-2xl font-bold text-white">
+                {user.subscription.effective_status === 'suspended'
+                  ? 'تم إيقاف حساب المؤسسة مؤقتاً'
+                  : 'انتهت مدة اشتراك المؤسسة'}
+              </h2>
+              <p className="text-sm text-slate-300 leading-relaxed">
+                تم إيقاف العمليات اليومية لمؤسسة <strong>{user.tenant_name}</strong> لحين تجديد الاشتراك.
+                جميع بيانات الطلاب والحضور والمدفوعات محفوظة بالكامل ولن يتم حذف أي سجل.
+              </p>
+              {user.role === 'admin' ? (
+                <div className="pt-2">
+                  <button
+                    type="button"
+                    onClick={() => handleSelectSection('tenant_subscription')}
+                    className="rounded-xl bg-gradient-to-l from-violet-600 to-indigo-600 px-6 py-3 text-sm font-bold text-white hover:from-violet-500 hover:to-indigo-500"
+                  >
+                    الانتقال لصفحة تجديد الاشتراك
+                  </button>
+                </div>
+              ) : (
+                <p className="text-xs text-amber-300">
+                  يرجى التواصل مع مدير المؤسسة لتجديد الاشتراك وإعادة التفعيل.
+                </p>
+              )}
+            </div>
+          ) : (
+            <>
+              {activeSection === 'dashboard' && (
+                <DashboardModule
+                  user={user}
+                  currencyLabel={currencyLabel}
+                  onNavigate={handleSelectSection}
+                  onOpenPublicRegister={() => navigateRoute('register', user.tenant_slug)}
+                />
+              )}
+              {activeSection === 'registrations' && user.role === 'admin' && (
+                <RegistrationsModule currencyLabel={currencyLabel} onUpdated={loadNotifications} />
+              )}
+              {activeSection === 'students' && (
+                <StudentsModule user={user} centerName={centerName} currencyLabel={currencyLabel} />
+              )}
+              {activeSection === 'scanner' && <QrScannerModule currencyLabel={currencyLabel} />}
+              {activeSection === 'attendance' && <AttendanceModule />}
+              {activeSection === 'teachers' && (
+                <TeachersModule user={user} currencyLabel={currencyLabel} />
+              )}
+              {activeSection === 'groups' && <GroupsModule user={user} currencyLabel={currencyLabel} />}
+              {activeSection === 'collection' && (user.role === 'admin' || user.role === 'accountant') && (
+                <SubscriptionCollectionModule
+                  user={user}
+                  centerName={centerName}
+                  currencyLabel={currencyLabel}
+                  receiptFooter={receiptFooter}
+                />
+              )}
+              {activeSection === 'subscriptions' && (
+                <SubscriptionsModule
+                  user={user}
+                  currencyLabel={currencyLabel}
+                  onQuickPay={(fee) => {
+                    setPrefillFee(fee);
+                    setActiveSection('payments');
+                  }}
+                />
+              )}
+              {activeSection === 'payments' && (
+                <PaymentsModule
+                  user={user}
+                  centerName={centerName}
+                  currencyLabel={currencyLabel}
+                  receiptFooter={receiptFooter}
+                  prefillFee={prefillFee}
+                  onClearPrefill={() => setPrefillFee(null)}
+                />
+              )}
+              {activeSection === 'reports' && (
+                <ReportsModule
+                  centerName={centerName}
+                  currencyLabel={currencyLabel}
+                  receiptFooter={receiptFooter}
+                />
+              )}
+              {activeSection === 'settings' && user.role === 'admin' && (
+                <SettingsModule
+                  user={user}
+                  onSettingsUpdated={loadSettingsSummary}
+                  onForceLogout={handleLogout}
+                />
+              )}
+            </>
           )}
         </main>
         <AppFooter />
