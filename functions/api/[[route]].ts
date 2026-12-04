@@ -772,9 +772,9 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       const ins = await db
         .prepare(
           `INSERT INTO users (tenant_id, username, full_name, phone, password_hash, role, status)
-           VALUES (1, ?, ?, ?, ?, 'admin', 'active')`
+           VALUES (?, ?, ?, ?, ?, 'admin', 'active')`
         )
-        .bind(username, fullName, phone, hashed)
+        .bind(setupTenantId, username, fullName, phone, hashed)
         .run();
       const adminId = ins.meta.last_row_id;
 
