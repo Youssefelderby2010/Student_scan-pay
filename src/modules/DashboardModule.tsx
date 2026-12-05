@@ -5,8 +5,12 @@ import {
   BookOpen,
   Calendar,
   CalendarCheck,
+  Check,
+  Copy,
   CreditCard,
+  ExternalLink,
   GraduationCap,
+  Link2,
   QrCode,
   RefreshCw,
   TrendingUp,
@@ -107,6 +111,7 @@ interface Props {
   user: AuthUser;
   currencyLabel: string;
   onNavigate: (section: NavSection) => void;
+  onPreviewTenantRegister: () => void;
 }
 
 function formatArabicToday(isoDate: string): string {
@@ -136,12 +141,28 @@ export const DashboardModule: React.FC<Props> = ({
   user,
   currencyLabel,
   onNavigate,
+  onPreviewTenantRegister,
 }) => {
   const [data, setData] = useState<DashboardPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
+  const [copiedRegUrl, setCopiedRegUrl] = useState(false);
   const [activeTrendIdx, setActiveTrendIdx] = useState<number | null>(null);
+
+  const tenantRegistrationUrl = `${window.location.origin}/register/${encodeURIComponent(
+    user.tenant_slug
+  )}`;
+
+  const handleCopyRegistrationUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(tenantRegistrationUrl);
+      setCopiedRegUrl(true);
+      setTimeout(() => setCopiedRegUrl(false), 2000);
+    } catch {
+      // Clipboard fallback ignored gracefully
+    }
+  };
 
   const loadData = (isManualRefresh = false) => {
     if (isManualRefresh) setRefreshing(true);
@@ -461,6 +482,53 @@ export const DashboardModule: React.FC<Props> = ({
           </div>
         )}
       </section>
+
+      {/* Tenant-Scoped Student Registration Link Card (Admin Only — Read-Only Tenant Identity) */}
+      {user.role === 'admin' && user.tenant_slug && (
+        <section className="rounded-2xl border border-violet-500/30 bg-[#0F172E] p-4 sm:p-5">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="min-w-0 space-y-1.5 flex-1">
+              <div className="flex items-center gap-2 text-violet-300">
+                <Link2 className="w-4 h-4 shrink-0" />
+                <h3 className="font-display text-sm sm:text-base font-bold text-white">
+                  رابط تسجيل الطلاب
+                </h3>
+              </div>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                هذا الرابط مخصص لمؤسستك فقط ({user.tenant_name}). أي طالب يسجل من خلاله يُربط تلقائياً بمؤسستك ويصل طلبه لقائمة الاعتماد.
+              </p>
+              <div
+                dir="ltr"
+                className="rounded-xl border border-slate-800 bg-[#080E20] px-3.5 py-2.5 font-mono-num text-xs text-sky-300 break-all text-left select-all"
+              >
+                {tenantRegistrationUrl}
+              </div>
+            </div>
+            <div className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={handleCopyRegistrationUrl}
+                className="min-h-[42px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-700 bg-[#0B1124] px-4 py-2 text-xs font-semibold text-slate-200 hover:border-violet-500/60 hover:text-white transition-colors whitespace-nowrap"
+              >
+                {copiedRegUrl ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5 text-violet-400" />
+                )}
+                <span>{copiedRegUrl ? 'تم نسخ الرابط' : 'نسخ الرابط'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onPreviewTenantRegister}
+                className="min-h-[42px] inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-l from-violet-600 to-indigo-600 px-4 py-2 text-xs font-bold text-white hover:from-violet-500 hover:to-indigo-500 transition-all whitespace-nowrap shadow-sm shadow-violet-950/60"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>معاينة صفحة التسجيل</span>
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* 2. Primary KPI Stat Cards (2 Columns on Mobile, 3 Columns on Desktop) */}
       <section aria-label="الإحصائيات الرئيسية">

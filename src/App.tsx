@@ -92,9 +92,26 @@ function normalizeBrandName(name?: string | null): string {
   return trimmed;
 }
 
+function parseRegisterRoute(pathname: string): {isRegisterRoute: boolean; tenantSlug: string | null} {
+  const cleanPath = pathname.replace(/\/+$/, '');
+  if (cleanPath === '/register') {
+    return {isRegisterRoute: true, tenantSlug: null};
+  }
+  const match = cleanPath.match(/^\/register\/([^/]+)$/);
+  if (match) {
+    try {
+      const decoded = decodeURIComponent(match[1]).trim();
+      return {isRegisterRoute: true, tenantSlug: decoded || null};
+    } catch {
+      return {isRegisterRoute: true, tenantSlug: null};
+    }
+  }
+  return {isRegisterRoute: false, tenantSlug: null};
+}
+
 export default function App() {
-  const [routeMode, setRouteMode] = useState<'app' | 'register'>(() =>
-    window.location.pathname.startsWith('/register') ? 'register' : 'app'
+  const [registerRoute, setRegisterRoute] = useState<{isRegisterRoute: boolean; tenantSlug: string | null}>(() =>
+    parseRegisterRoute(window.location.pathname)
   );
   const [bootLoading, setBootLoading] = useState(true);
   const [needsInitialSetup, setNeedsInitialSetup] = useState(false);
@@ -128,7 +145,7 @@ export default function App() {
   useEffect(() => {
     loadBootStatus();
     const onPopState = () => {
-      setRouteMode(window.location.pathname.startsWith('/register') ? 'register' : 'app');
+      setRegisterRoute(parseRegisterRoute(window.location.pathname));
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -185,7 +202,17 @@ export default function App() {
     if (`${window.location.pathname}${window.location.search}` !== '/') {
       window.history.pushState({}, '', '/');
     }
-    setRouteMode('app');
+    setRegisterRoute({isRegisterRoute: false, tenantSlug: null});
+  };
+
+  const navigateToTenantRegister = (tenantSlug: string) => {
+    const cleanSlug = tenantSlug.trim();
+    if (!cleanSlug) return;
+    const targetPath = `/register/${encodeURIComponent(cleanSlug)}`;
+    if (`${window.location.pathname}${window.location.search}` !== targetPath) {
+      window.history.pushState({}, '', targetPath);
+    }
+    setRegisterRoute({isRegisterRoute: true, tenantSlug: cleanSlug});
   };
 
   const handleLogout = async () => {
@@ -251,11 +278,14 @@ export default function App() {
     );
   }
 
-  // Direct /register URL -> Blocked Self-Registration Notice
-  if (routeMode === 'register') {
+  // Per-Tenant Student Self-Registration (/register/{tenant_slug}) or blocked /register
+  if (registerRoute.isRegisterRoute) {
     return (
       <>
-        <PublicRegisterPage onBackToLogin={navigateToLogin} />
+        <PublicRegisterPage
+          tenantSlug={registerRoute.tenantSlug}
+          onBackToLogin={navigateToLogin}
+        />
         <OfflineIndicator />
       </>
     );
@@ -612,6 +642,7 @@ export default function App() {
                   user={user}
                   currencyLabel={currencyLabel}
                   onNavigate={handleSelectSection}
+                  onPreviewTenantRegister={() => navigateToTenantRegister(user.tenant_slug)}
                 />
               )}
               {activeSection === 'registrations' && user.role === 'admin' && (

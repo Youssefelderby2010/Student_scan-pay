@@ -706,7 +706,7 @@ function buildSeedTenantDefaultSettingsStmts(
     ['currency_label', 'ج.م'],
     ['default_monthly_fee', '300'],
     ['receipt_footer', 'شكراً لتعاونكم — Scan & Pay'],
-    ['registration_open', '0'],
+    ['registration_open', '1'],
   ];
   return defaults.map(([k, v]) =>
     db
@@ -1245,6 +1245,68 @@ async function resolvePublicTenant(
   };
 }
 
+const TENANT_SLUG_REGEX = /^[a-z0-9][a-z0-9_-]{1,63}$/i;
+const publicRateBuckets = new Map<string, number[]>();
+
+function checkInMemoryRateLimit(key: string, maxRequests: number, windowMs: number): boolean {
+  const now = Date.now();
+  const prev = publicRateBuckets.get(key) || [];
+  const active = prev.filter((ts) => now - ts < windowMs);
+  if (active.length >= maxRequests) {
+    publicRateBuckets.set(key, active);
+    return false;
+  }
+  active.push(now);
+  publicRateBuckets.set(key, active);
+  if (publicRateBuckets.size > 500) {
+    for (const [k, list] of publicRateBuckets.entries()) {
+      if (list.every((ts) => now - ts >= windowMs)) {
+        publicRateBuckets.delete(k);
+      }
+    }
+  }
+  return true;
+}
+
+async function resolveStrictTenantBySlug(
+  db: D1Database,
+  rawSlug: unknown,
+  capsOverride?: SchemaCapabilities
+): Promise<{id: string; name: string; slug: string; status: 'active' | 'suspended'} | null> {
+  if (typeof rawSlug !== 'string') return null;
+  const slug = rawSlug.trim();
+  if (!slug || !TENANT_SLUG_REGEX.test(slug)) return null;
+
+  const caps = capsOverride || (await getSchemaCapabilities(db));
+  if (!caps.hasTenantsTable) {
+    return null;
+  }
+
+  const fields = buildTenantSelectSql(caps, '');
+  let row: {id: string | number; name: string; slug: string | number; status: string} | null = null;
+
+  if (caps.hasTenantSlug) {
+    row = await db
+      .prepare(`SELECT ${fields} FROM tenants WHERE LOWER(slug) = LOWER(?) LIMIT 1`)
+      .bind(slug)
+      .first<{id: string | number; name: string; slug: string | number; status: string}>();
+  } else {
+    row = await db
+      .prepare(`SELECT ${fields} FROM tenants WHERE LOWER(id) = LOWER(?) LIMIT 1`)
+      .bind(slug)
+      .first<{id: string | number; name: string; slug: string | number; status: string}>();
+  }
+
+  if (!row) return null;
+  const tid = normalizeTenantId(row.id, caps.defaultTenantId);
+  return {
+    id: tid,
+    name: row.name || 'Scan & Pay',
+    slug: normalizeTenantId(row.slug, tid),
+    status: row.status === 'suspended' ? 'suspended' : 'active',
+  };
+}
+
 // ============================================================================
 // Main Cloudflare Pages Function Router
 // ============================================================================
@@ -1673,13 +1735,14 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     }
 
     // =======================================================================
-    // 2. PUBLIC STUDENT SELF-REGISTRATION — PERMANENTLY DISABLED
+    // 2. PUBLIC STUDENT SELF-REGISTRATION — STRICTLY PER-TENANT (/register/:slug)
+    //    Global unified endpoints remain permanently blocked (403).
     // =======================================================================
     if (path === '/public/registration-options' && method === 'GET') {
       return json(
         {
-          error: 'التسجيل الذاتي للطلاب غير متاح حالياً. يرجى التواصل مع إدارة المركز لتسجيل حسابك.',
-          code: 'SELF_REGISTRATION_DISABLED',
+          error: 'التسجيل العام الموحد غير متاح. يرجى استخدام رابط التسجيل الخاص بمركزك.',
+          code: 'GLOBAL_REGISTRATION_DISABLED',
           registrationOpen: false,
           teachers: [],
           groups: [],
@@ -1691,10 +1754,240 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     if (path === '/public/register' && method === 'POST') {
       return json(
         {
-          error: 'التسجيل الذاتي للطلاب غير متاح حالياً. يرجى التواصل مع إدارة المركز لتسجيل حسابك.',
-          code: 'SELF_REGISTRATION_DISABLED',
+          error: 'التسجيل العام الموحد غير متاح. يرجى استخدام رابط التسجيل الخاص بمركزك.',
+          code: 'GLOBAL_REGISTRATION_DISABLED',
         },
         403
+      );
+    }
+
+    const publicTenantRegMatch = path.match(/^\/public\/register\/([^/]+)$/);
+    if (publicTenantRegMatch && method === 'GET') {
+      const safeIp = ip || 'unknown';
+      if (!checkInMemoryRateLimit(`pub_reg_info:${safeIp}`, 30, 60_000)) {
+        return json({error: 'تم تجاوز عدد الطلبات المسموح به. يرجى المحاولة بعد قليل.'}, 429);
+      }
+
+      let rawSlug = '';
+      try {
+        rawSlug = decodeURIComponent(publicTenantRegMatch[1]).trim();
+      } catch {
+        return json({error: 'رابط المؤسسة غير صالح.'}, 400);
+      }
+
+      const targetTenant = await resolveStrictTenantBySlug(db, rawSlug, caps);
+      if (!targetTenant) {
+        return json({error: 'رابط التسجيل غير صحيح أو المؤسسة غير موجودة.'}, 404);
+      }
+
+      const subState = await evaluateTenantSubscription(db, targetTenant.id, caps);
+      if (targetTenant.status === 'suspended' || subState.is_blocked) {
+        return json(
+          {
+            registrationOpen: false,
+            blocked: true,
+            centerName: targetTenant.name,
+            tenantSlug: targetTenant.slug,
+            error: 'التسجيل غير متاح حالياً لهذه المؤسسة.',
+          },
+          403
+        );
+      }
+
+      const [regOpen, centerName] = await Promise.all([
+        getSetting(db, 'registration_open', '1', targetTenant.id, caps),
+        getSetting(db, 'center_name', targetTenant.name, targetTenant.id, caps),
+      ]);
+
+      return json({
+        registrationOpen: regOpen === '1',
+        centerName: centerName || targetTenant.name,
+        tenantSlug: targetTenant.slug,
+      });
+    }
+
+    if (publicTenantRegMatch && method === 'POST') {
+      const safeIp = ip || 'unknown';
+      if (!checkInMemoryRateLimit(`pub_reg_submit:${safeIp}`, 8, 5 * 60_000)) {
+        return json(
+          {error: 'تم تجاوز الحد المسموح من محاولات التسجيل. يرجى الانتظار قليلاً والمحاولة مرة أخرى.'},
+          429
+        );
+      }
+      const recentRegAttempts = await countRecentAuditAttempts(
+        db,
+        ['STUDENT_SELF_REGISTERED', 'STUDENT_SELF_REGISTER_REJECTED'],
+        safeIp,
+        15
+      );
+      if (recentRegAttempts >= 10) {
+        return json(
+          {error: 'تم تجاوز الحد المسموح من محاولات التسجيل. يرجى الانتظار 15 دقيقة والمحاولة مرة أخرى.'},
+          429
+        );
+      }
+
+      let rawSlug = '';
+      try {
+        rawSlug = decodeURIComponent(publicTenantRegMatch[1]).trim();
+      } catch {
+        return json({error: 'رابط المؤسسة غير صالح.'}, 400);
+      }
+
+      const targetTenant = await resolveStrictTenantBySlug(db, rawSlug, caps);
+      if (!targetTenant) {
+        await writeAuditLog(db, {
+          tenantId: caps.defaultTenantId,
+          action: 'STUDENT_SELF_REGISTER_REJECTED',
+          entityType: 'registration',
+          entityId: rawSlug.slice(0, 64),
+          details: {reason: 'INVALID_TENANT_SLUG'},
+          ipAddress: safeIp,
+        });
+        return json({error: 'رابط التسجيل غير صحيح أو المؤسسة غير موجودة.'}, 404);
+      }
+
+      const body = await readJsonBody(request);
+      // Security: strictly forbid any client-supplied tenant identifier override
+      const spoofKeys = ['tenant_id', 'tenantId', 'tenant', 'tenant_slug', 'tenantSlug'];
+      const hasSpoofedField = spoofKeys.some((k) => body[k] !== undefined && body[k] !== null && body[k] !== '');
+      const hasQueryTenant = url.searchParams.has('tenant') || url.searchParams.has('tenant_id');
+      if (hasSpoofedField || hasQueryTenant) {
+        await writeAuditLog(db, {
+          tenantId: targetTenant.id,
+          action: 'STUDENT_SELF_REGISTER_REJECTED',
+          entityType: 'registration',
+          entityId: targetTenant.slug,
+          details: {reason: 'TENANT_SPOOF_ATTEMPT'},
+          ipAddress: safeIp,
+        });
+        return json(
+          {
+            error: 'غير مسموح بتحديد أو تعديل هوية المؤسسة يدوياً.',
+            code: 'TENANT_OVERRIDE_FORBIDDEN',
+          },
+          403
+        );
+      }
+
+      // Server-derived tenant_id ONLY — never from client payload
+      const pubTenantId = targetTenant.id;
+      const subState = await evaluateTenantSubscription(db, pubTenantId, caps);
+      if (targetTenant.status === 'suspended' || subState.is_blocked) {
+        return json({error: 'عذراً، التسجيل غير متاح حالياً لهذه المؤسسة.'}, 403);
+      }
+      if ((await getSetting(db, 'registration_open', '1', pubTenantId, caps)) !== '1') {
+        return json({error: 'التسجيل الذاتي مغلق حالياً من قبل إدارة هذه المؤسسة.'}, 403);
+      }
+
+      const fullName = cleanText(body.full_name, 140);
+      const phone = normalizePhone(body.phone);
+      const parentPhone = normalizePhone(body.parent_phone);
+      const stage = cleanText(body.stage, 80);
+      const grade = cleanText(body.grade, 80);
+      const schoolName = cleanText(body.school_name, 140);
+      const address = cleanText(body.address, 200);
+      const consentAccepted = body.consent_accepted === true;
+      const password = typeof body.password === 'string' ? body.password : '';
+
+      if (fullName.length < 4) {
+        return json({error: 'يرجى إدخال الاسم العربي الثلاثي أو الرباعي بشكل صحيح.'}, 400);
+      }
+      if (!isValidPhone(phone)) {
+        return json({error: 'رقم هاتف الطالب غير صحيح. يرجى إدخال رقم موبايل صحيح.'}, 400);
+      }
+      if (!isValidPhone(parentPhone)) {
+        return json({error: 'رقم هاتف ولي الأمر غير صحيح. يرجى إدخال رقم موبايل صحيح.'}, 400);
+      }
+      if (!stage || !grade) {
+        return json({error: 'يرجى اختيار المرحلة الدراسية والصف الدراسي.'}, 400);
+      }
+      if (!consentAccepted) {
+        return json({error: 'يجب الموافقة على إقرار صحة البيانات قبل تأكيد التسجيل.'}, 400);
+      }
+      if (password.length < 6 || password.length > 128) {
+        return json({error: 'يرجى اختيار كلمة مرور لحساب الطالب (6 أحرف على الأقل).'}, 400);
+      }
+
+      let photoData = '';
+      try {
+        photoData = validatePhotoDataUrl(body.photo_data);
+      } catch (e: unknown) {
+        return json({error: e instanceof Error ? e.message : 'صورة غير صالحة.'}, 400);
+      }
+
+      // Duplicate prevention without leaking student codes or cross-tenant records
+      const existingPhone = await db
+        .prepare('SELECT id FROM students WHERE phone = ? LIMIT 1')
+        .bind(phone)
+        .first<{id: number}>();
+      if (existingPhone) {
+        return json({error: 'رقم الهاتف مسجل بالفعل في النظام. يرجى مراجعة إدارة المركز.'}, 409);
+      }
+
+      const existingSame = await db
+        .prepare('SELECT id FROM students WHERE tenant_id = ? AND full_name = ? AND parent_phone = ? LIMIT 1')
+        .bind(pubTenantId, fullName, parentPhone)
+        .first<{id: number}>();
+      if (existingSame) {
+        return json({error: 'يوجد طلب تسجيل مطابق بالفعل لهذا الطالب ورقم ولي الأمر.'}, 409);
+      }
+
+      const studentCode = await nextD1Code(db, 'student');
+      const qrToken = generateQrToken();
+      const passHash = await hashPasswordWeb(password);
+
+      const ins = await db
+        .prepare(
+          `INSERT INTO students (
+            tenant_id, student_code, qr_token, full_name, phone, parent_phone,
+            stage, grade, school_name, address, photo_data, status, consent_accepted
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1)`
+        )
+        .bind(pubTenantId, studentCode, qrToken, fullName, phone, parentPhone, stage, grade, schoolName, address, photoData)
+        .run();
+      const studentId = ins.meta.last_row_id;
+
+      await db.batch([
+        db
+          .prepare(
+            `INSERT INTO users (tenant_id, username, full_name, phone, password_hash, role, student_id, status)
+             VALUES (?, ?, ?, ?, ?, 'student', ?, 'pending')`
+          )
+          .bind(pubTenantId, studentCode, fullName, phone, passHash, studentId),
+        db
+          .prepare(
+            `INSERT INTO student_registration_requests (tenant_id, student_id, preferred_teacher_id, preferred_group_id, status)
+             VALUES (?, ?, NULL, NULL, 'pending')`
+          )
+          .bind(pubTenantId, studentId),
+        db
+          .prepare(
+            `INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id)
+             VALUES (?, 'admin', 'طلب تسجيل طالب جديد', ?, 'registration', 'student', ?)`
+          )
+          .bind(pubTenantId, `قام الطالب ${fullName} بالتسجيل (${studentCode}) وبانتظار موافقة الإدارة.`, studentId),
+      ]);
+
+      await writeAuditLog(db, {
+        tenantId: pubTenantId,
+        action: 'STUDENT_SELF_REGISTERED',
+        entityType: 'student',
+        entityId: studentId,
+        details: {studentCode, fullName, tenantSlug: targetTenant.slug},
+        ipAddress: safeIp,
+      });
+
+      return json(
+        {
+          student_id: studentId,
+          student_code: studentCode,
+          status: 'pending',
+          center_name: targetTenant.name,
+          message:
+            'تم استلام طلب التسجيل بنجاح وتوليد رقمك التعريفي الدائم. حسابك الآن قيد المراجعة وسيتم تفعيله فور موافقة إدارة المركز.',
+        },
+        201
       );
     }
 
@@ -5525,7 +5818,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (!settings.center_name) settings.center_name = user.tenant_name || 'Scan & Pay';
       if (!settings.currency_label) settings.currency_label = 'ج.م';
       if (!settings.default_monthly_fee) settings.default_monthly_fee = '300';
-      settings.registration_open = '0';
+      if (!settings.registration_open) settings.registration_open = '1';
       return json({settings, tenantSlug: user.tenant_slug});
     }
 
@@ -5539,6 +5832,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         'currency_label',
         'default_monthly_fee',
         'receipt_footer',
+        'registration_open',
       ];
       const rawBody = await readJsonBody(request);
       const body =
@@ -5547,7 +5841,13 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           : rawBody;
       for (const k of allowedKeys) {
         if (body[k] !== undefined) {
-          await setSetting(db, k, cleanText(String(body[k]), 300), tenantId, caps);
+          const val =
+            k === 'registration_open'
+              ? String(body[k]) === '1' || body[k] === true
+                ? '1'
+                : '0'
+              : cleanText(String(body[k]), 300);
+          await setSetting(db, k, val, tenantId, caps);
         }
       }
       if (caps.hasTenantsTable && body.center_name !== undefined && cleanText(String(body.center_name), 140).length >= 2) {
