@@ -847,7 +847,7 @@ async function evaluateTenantSubscription(
   const endRef = subRow.status === 'trial' && subRow.trial_ends_at ? subRow.trial_ends_at : subRow.current_period_end;
   const endMs = parseSqliteDateMs(endRef);
   const msRemaining = endMs - Date.now();
-  const daysRemaining = msRemaining > 0 ? Math.ceil(msRemaining / 86400000) : 0;
+  const rawDaysRemaining = msRemaining > 0 ? Math.ceil(msRemaining / 86400000) : 0;
 
   let effectiveStatus: 'trial' | 'active' | 'expired' | 'suspended' = subRow.status;
   if (tenantStatus === 'suspended' || subRow.status === 'suspended') {
@@ -856,6 +856,7 @@ async function evaluateTenantSubscription(
     effectiveStatus = 'expired';
   }
 
+  const daysRemaining = effectiveStatus === 'expired' ? 0 : rawDaysRemaining;
   const isBlocked = effectiveStatus === 'expired' || effectiveStatus === 'suspended';
   const isExpiringSoon = !isBlocked && daysRemaining <= warningDays;
 
@@ -2947,6 +2948,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
             status: string;
             monthly_price: number;
             currency: string;
+            trial_ends_at?: string | null;
             current_period_end: string;
           }>();
 
@@ -2965,25 +2967,90 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
           return json({error: 'لا يمكنك إيقاف مؤسسة المالك الأساسية الحالية.'}, 400);
         }
 
-        const planName = cleanPlanName(
-          body.plan_name ?? body.subscription_plan,
-          currentSub?.plan_name || (explicitStatus === 'trial' ? 'trial_7d' : 'monthly')
-        );
+        // Strict separation: forbid monthly extensions on trial subscriptions
+        const hasExtendMonthsParam =
+          body.extend_months !== undefined &&
+          body.extend_months !== null &&
+          String(body.extend_months).trim() !== '';
+        if (explicitStatus === 'trial' && hasExtendMonthsParam) {
+          return json(
+            {
+              error:
+                'لا يُسمح باستخدام التمديد الشهري مع الفترة التجريبية. مدة التجربة الافتراضية 7 أيام فقط، وللتمديد الشهري يرجى اختيار حالة «نشط (Active)».',
+              code: 'TRIAL_MONTHLY_EXTENSION_FORBIDDEN',
+            },
+            400
+          );
+        }
+
+        const planName =
+          explicitStatus === 'trial'
+            ? 'trial_7d'
+            : cleanPlanName(body.plan_name ?? body.subscription_plan, currentSub?.plan_name || 'monthly');
 
         const now = new Date();
         const existingEndMs = parseSqliteDateMs(currentSub?.current_period_end);
-        const anchorDate = existingEndMs > now.getTime() ? new Date(existingEndMs) : now;
+        const existingTrialEndMs = parseSqliteDateMs(currentSub?.trial_ends_at ?? currentSub?.current_period_end);
 
         let newEndDate: Date;
-        if (typeof body.current_period_end === 'string' && body.current_period_end.trim()) {
-          const parsed = parseSqliteDateMs(body.current_period_end.trim());
-          if (!parsed) return json({error: 'تاريخ انتهاء الاشتراك غير صالح.'}, 400);
-          newEndDate = new Date(parsed);
-        } else if (body.extend_days !== undefined && Number(body.extend_days) !== 0) {
-          newEndDate = addDaysToDate(anchorDate, Number(body.extend_days));
+        let resetPeriodStart = false;
+
+        if (explicitStatus === 'trial') {
+          // Dedicated Trial Logic — strictly decoupled from monthly paid renewals (default 7 days)
+          if (typeof body.current_period_end === 'string' && body.current_period_end.trim()) {
+            const parsed = parseSqliteDateMs(body.current_period_end.trim());
+            if (!parsed) return json({error: 'تاريخ انتهاء الفترة التجريبية غير صالح.'}, 400);
+            newEndDate = new Date(parsed);
+          } else if (body.extend_days !== undefined && body.extend_days !== null && String(body.extend_days).trim() !== '') {
+            const extDays = Math.floor(Number(body.extend_days));
+            if (!Number.isFinite(extDays) || extDays < 1 || extDays > 14) {
+              return json({error: 'تمديد الفترة التجريبية بالأيام يجب أن يكون بين 1 و14 يوماً فقط.'}, 400);
+            }
+            const trialAnchor =
+              currentSub?.status === 'trial' && existingTrialEndMs > now.getTime()
+                ? new Date(existingTrialEndMs)
+                : now;
+            newEndDate = addDaysToDate(trialAnchor, extDays);
+          } else {
+            const rawTrialDays =
+              body.trial_days !== undefined && body.trial_days !== null && String(body.trial_days).trim() !== ''
+                ? Math.floor(Number(body.trial_days))
+                : 7;
+            if (!Number.isFinite(rawTrialDays) || rawTrialDays < 1 || rawTrialDays > 14) {
+              return json({error: 'مدة الفترة التجريبية يجب أن تكون بين 1 و14 يوماً (الافتراضي 7 أيام).'}, 400);
+            }
+            newEndDate = addDaysToDate(now, rawTrialDays);
+            resetPeriodStart = true;
+          }
+        } else if (explicitStatus === 'expired') {
+          if (typeof body.current_period_end === 'string' && body.current_period_end.trim()) {
+            const parsed = parseSqliteDateMs(body.current_period_end.trim());
+            if (!parsed) return json({error: 'تاريخ انتهاء الاشتراك غير صالح.'}, 400);
+            newEndDate = new Date(parsed);
+          } else {
+            newEndDate = now;
+          }
+        } else if (explicitStatus === 'suspended') {
+          if (typeof body.current_period_end === 'string' && body.current_period_end.trim()) {
+            const parsed = parseSqliteDateMs(body.current_period_end.trim());
+            if (!parsed) return json({error: 'تاريخ انتهاء الاشتراك غير صالح.'}, 400);
+            newEndDate = new Date(parsed);
+          } else {
+            newEndDate = existingEndMs > 0 ? new Date(existingEndMs) : now;
+          }
         } else {
-          const months = Math.max(1, Math.min(36, Math.floor(Number(body.extend_months) || 1)));
-          newEndDate = addMonthsToDate(anchorDate, months);
+          // Paid Active Subscription Logic — unchanged
+          const anchorDate = existingEndMs > now.getTime() ? new Date(existingEndMs) : now;
+          if (typeof body.current_period_end === 'string' && body.current_period_end.trim()) {
+            const parsed = parseSqliteDateMs(body.current_period_end.trim());
+            if (!parsed) return json({error: 'تاريخ انتهاء الاشتراك غير صالح.'}, 400);
+            newEndDate = new Date(parsed);
+          } else if (body.extend_days !== undefined && Number(body.extend_days) !== 0) {
+            newEndDate = addDaysToDate(anchorDate, Number(body.extend_days));
+          } else {
+            const months = Math.max(1, Math.min(36, Math.floor(Number(body.extend_months) || 1)));
+            newEndDate = addMonthsToDate(anchorDate, months);
+          }
         }
 
         const newEndSql = toSqliteUtc(newEndDate);
@@ -2999,6 +3066,9 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
             'current_period_end = ?',
           ];
           const updVals: unknown[] = [planName, explicitStatus, monthlyPrice, newEndSql];
+          if (resetPeriodStart) {
+            updFields.push(`current_period_start = datetime('now')`);
+          }
           if (caps.hasSubTrialEndsAt) {
             updFields.push(`trial_ends_at = CASE WHEN ? = 'trial' THEN ? ELSE trial_ends_at END`);
             updVals.push(explicitStatus, newEndSql);

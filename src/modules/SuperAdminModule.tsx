@@ -118,6 +118,7 @@ export const SuperAdminModule: React.FC = () => {
 
   // Extend subscription inside detail
   const [extendMonths, setExtendMonths] = useState('1');
+  const [trialDurationDays, setTrialDurationDays] = useState('7');
   const [extendStatus, setExtendStatus] = useState<'active' | 'trial' | 'expired' | 'suspended'>('active');
   const [extendPlanName, setExtendPlanName] = useState('monthly');
   const [extendNotes, setExtendNotes] = useState('');
@@ -181,8 +182,13 @@ export const SuperAdminModule: React.FC = () => {
       setEditEmail(res.tenant.email || '');
       setEditAddress(res.tenant.address || '');
       setEditPrice(String(res.subscription.monthly_price));
-      setExtendPlanName(res.subscription.plan_name || 'monthly');
-      setExtendStatus(res.subscription.effective_status === 'trial' ? 'active' : 'active');
+      setExtendPlanName(
+        res.subscription.plan_name && res.subscription.plan_name !== 'trial_7d'
+          ? res.subscription.plan_name
+          : 'monthly'
+      );
+      setExtendStatus('active');
+      setTrialDurationDays('7');
     } catch (err) {
       setBanner({
         type: 'error',
@@ -324,17 +330,28 @@ export const SuperAdminModule: React.FC = () => {
     setExtendingSub(true);
     setBanner(null);
     try {
+      const basePayload: Record<string, unknown> = {
+        status: extendStatus,
+        monthly_price: editPrice ? Number(editPrice) : undefined,
+        notes: extendNotes || undefined,
+      };
+
+      if (extendStatus === 'trial') {
+        // Strictly decoupled from monthly renewal — NEVER send extend_months for trial
+        basePayload.plan_name = 'trial_7d';
+        basePayload.trial_days = Math.max(1, Math.min(14, Math.floor(Number(trialDurationDays) || 7)));
+      } else if (extendStatus === 'active') {
+        basePayload.extend_months = Math.max(1, Math.min(36, Math.floor(Number(extendMonths) || 1)));
+        basePayload.plan_name = extendPlanName === 'trial_7d' ? 'monthly' : extendPlanName;
+      } else {
+        basePayload.plan_name = extendPlanName;
+      }
+
       const res = await apiRequest<{message: string}>(
         `/api/super-admin/tenants/${encodeURIComponent(tenantDetail.tenant.id)}/subscription/extend`,
         {
           method: 'POST',
-          body: {
-            extend_months: Number(extendMonths) || 1,
-            status: extendStatus,
-            plan_name: extendPlanName,
-            monthly_price: editPrice ? Number(editPrice) : undefined,
-            notes: extendNotes || undefined,
-          },
+          body: basePayload,
         }
       );
       setBanner({type: 'success', text: res.message});
@@ -1512,39 +1529,22 @@ export const SuperAdminModule: React.FC = () => {
                     <h4 className="text-xs font-bold text-white border-b border-slate-800 pb-2">
                       تمديد أو تعديل حالة الاشتراك يدوياً
                     </h4>
-                    <div className="grid grid-cols-3 gap-2">
-                      <div>
-                        <label className="block text-[11px] text-slate-400 mb-1">تمديد (أشهر)</label>
-                        <input
-                          type="number"
-                          min="1"
-                          max="36"
-                          value={extendMonths}
-                          onChange={(e) => setExtendMonths(e.target.value)}
-                          className="w-full rounded-lg border border-slate-700 bg-[#060A17] px-2.5 py-2 text-xs font-mono-num text-white"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[11px] text-slate-400 mb-1">الخطة</label>
-                        <select
-                          value={extendPlanName}
-                          onChange={(e) => setExtendPlanName(e.target.value)}
-                          className="w-full rounded-lg border border-slate-700 bg-[#060A17] px-2 py-2 text-xs text-white"
-                        >
-                          <option value="monthly">شهري (monthly)</option>
-                          <option value="quarterly">ربع سنوي (quarterly)</option>
-                          <option value="annual">سنوي (annual)</option>
-                          <option value="enterprise">مؤسسات (enterprise)</option>
-                          <option value="standard">أساسي (standard)</option>
-                          <option value="trial_7d">تجريبي (trial_7d)</option>
-                        </select>
-                      </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                       <div>
                         <label className="block text-[11px] text-slate-400 mb-1">الحالة الجديدة</label>
                         <select
                           value={extendStatus}
-                          onChange={(e) => setExtendStatus(e.target.value as typeof extendStatus)}
-                          className="w-full rounded-lg border border-slate-700 bg-[#060A17] px-2 py-2 text-xs text-white"
+                          onChange={(e) => {
+                            const next = e.target.value as typeof extendStatus;
+                            setExtendStatus(next);
+                            if (next === 'trial') {
+                              setExtendPlanName('trial_7d');
+                              setTrialDurationDays('7');
+                            } else if (next === 'active' && extendPlanName === 'trial_7d') {
+                              setExtendPlanName('monthly');
+                            }
+                          }}
+                          className="w-full rounded-lg border border-slate-700 bg-[#060A17] px-2.5 py-2 text-xs text-white"
                         >
                           <option value="active">نشط (Active)</option>
                           <option value="trial">تجريبي (Trial)</option>
@@ -1552,12 +1552,88 @@ export const SuperAdminModule: React.FC = () => {
                           <option value="suspended">موقوف (Suspended)</option>
                         </select>
                       </div>
+
+                      {extendStatus === 'active' && (
+                        <>
+                          <div>
+                            <label className="block text-[11px] text-slate-400 mb-1">تمديد (أشهر)</label>
+                            <input
+                              type="number"
+                              min="1"
+                              max="36"
+                              value={extendMonths}
+                              onChange={(e) => setExtendMonths(e.target.value)}
+                              className="w-full rounded-lg border border-slate-700 bg-[#060A17] px-2.5 py-2 text-xs font-mono-num text-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-slate-400 mb-1">الخطة</label>
+                            <select
+                              value={extendPlanName === 'trial_7d' ? 'monthly' : extendPlanName}
+                              onChange={(e) => setExtendPlanName(e.target.value)}
+                              className="w-full rounded-lg border border-slate-700 bg-[#060A17] px-2.5 py-2 text-xs text-white"
+                            >
+                              <option value="monthly">شهري (monthly)</option>
+                              <option value="quarterly">ربع سنوي (quarterly)</option>
+                              <option value="annual">سنوي (annual)</option>
+                              <option value="enterprise">مؤسسات (enterprise)</option>
+                              <option value="standard">أساسي (standard)</option>
+                            </select>
+                          </div>
+                        </>
+                      )}
+
+                      {extendStatus === 'trial' && (
+                        <>
+                          <div>
+                            <label className="block text-[11px] text-slate-400 mb-1">مدة التجربة (أيام)</label>
+                            <input
+                              type="number"
+                              min="1"
+                              max="14"
+                              value={trialDurationDays}
+                              onChange={(e) => setTrialDurationDays(e.target.value)}
+                              className="w-full rounded-lg border border-slate-700 bg-[#060A17] px-2.5 py-2 text-xs font-mono-num text-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-slate-400 mb-1">الخطة</label>
+                            <input
+                              type="text"
+                              readOnly
+                              value="تجريبي (trial_7d)"
+                              className="w-full rounded-lg border border-slate-800 bg-[#060A17]/70 px-2.5 py-2 text-xs text-slate-300 cursor-not-allowed"
+                            />
+                          </div>
+                        </>
+                      )}
+
+                      {(extendStatus === 'expired' || extendStatus === 'suspended') && (
+                        <div className="sm:col-span-2 flex items-end">
+                          <p className="text-[11px] text-slate-400 leading-relaxed pb-1.5">
+                            {extendStatus === 'expired'
+                              ? 'سيتم إنهاء الاشتراك فوراً وإيقاف العمليات التشغيلية دون إضافة أي مدة جديدة.'
+                              : 'سيتم إيقاف المؤسسة مؤقتاً مع الاحتفاظ بتاريخ انتهاء اشتراكها الحالي دون إضافة أشهر.'}
+                          </p>
+                        </div>
+                      )}
                     </div>
+
+                    {extendStatus === 'trial' && (
+                      <div className="rounded-lg border border-sky-500/30 bg-sky-950/25 px-3 py-2 text-[11px] text-sky-200 leading-relaxed">
+                        مدة الفترة التجريبية الافتراضية <strong>7 أيام</strong> بالضبط من تاريخ التطبيق ولا يُطبق عليها التمديد الشهري. لتفعيل اشتراك مدفوع بالشهر اختر حالة «نشط (Active)».
+                      </div>
+                    )}
+
                     <div>
                       <label className="block text-[11px] text-slate-400 mb-1">ملاحظة إدارية</label>
                       <input
                         type="text"
-                        placeholder="مثال: تجديد شهر إضافي..."
+                        placeholder={
+                          extendStatus === 'trial'
+                            ? 'مثال: ضبط الفترة التجريبية إلى 7 أيام...'
+                            : 'مثال: تجديد شهر إضافي...'
+                        }
                         value={extendNotes}
                         onChange={(e) => setExtendNotes(e.target.value)}
                         className="w-full rounded-lg border border-slate-700 bg-[#060A17] px-3 py-2 text-xs text-white"
@@ -1568,7 +1644,11 @@ export const SuperAdminModule: React.FC = () => {
                       disabled={extendingSub}
                       className="w-full rounded-lg bg-emerald-600 py-2 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
                     >
-                      {extendingSub ? 'جاري التحديث...' : 'تطبيق وتحديث الاشتراك'}
+                      {extendingSub
+                        ? 'جاري التحديث...'
+                        : extendStatus === 'trial'
+                        ? 'تطبيق الفترة التجريبية'
+                        : 'تطبيق وتحديث الاشتراك'}
                     </button>
                   </form>
                 </div>
