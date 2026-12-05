@@ -5,10 +5,7 @@ import {
   BookOpen,
   Calendar,
   CalendarCheck,
-  Check,
-  Copy,
   CreditCard,
-  ExternalLink,
   GraduationCap,
   QrCode,
   RefreshCw,
@@ -110,7 +107,6 @@ interface Props {
   user: AuthUser;
   currencyLabel: string;
   onNavigate: (section: NavSection) => void;
-  onOpenPublicRegister: () => void;
 }
 
 function formatArabicToday(isoDate: string): string {
@@ -140,19 +136,12 @@ export const DashboardModule: React.FC<Props> = ({
   user,
   currencyLabel,
   onNavigate,
-  onOpenPublicRegister,
 }) => {
   const [data, setData] = useState<DashboardPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
-  const [copied, setCopied] = useState(false);
   const [activeTrendIdx, setActiveTrendIdx] = useState<number | null>(null);
-
-  const registrationUrl =
-    user.tenant_slug && user.tenant_slug !== 'default' && user.tenant_slug !== 'main_tenant'
-      ? `${window.location.origin}/register?tenant=${encodeURIComponent(user.tenant_slug)}`
-      : `${window.location.origin}/register`;
 
   const loadData = (isManualRefresh = false) => {
     if (isManualRefresh) setRefreshing(true);
@@ -175,16 +164,6 @@ export const DashboardModule: React.FC<Props> = ({
   useEffect(() => {
     loadData();
   }, []);
-
-  const handleCopyLink = async () => {
-    try {
-      await navigator.clipboard.writeText(registrationUrl);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // Clipboard fallback ignored gracefully
-    }
-  };
 
   // Merge recent self-registration requests and manually added students without duplicates
   const recentStudentActivity = useMemo(() => {
@@ -337,7 +316,7 @@ export const DashboardModule: React.FC<Props> = ({
   }> = [
     {
       id: 'new-student',
-      label: 'تسجيل طالب جديد',
+      label: 'إضافة طالب جديد',
       hint: 'إضافة وإدارة الطلاب',
       icon: UserPlus,
       accentClass: 'bg-violet-500/15 text-violet-300 border-violet-500/25',
@@ -461,31 +440,6 @@ export const DashboardModule: React.FC<Props> = ({
               <RefreshCw className={`w-3.5 h-3.5 text-sky-400 ${refreshing ? 'animate-spin' : ''}`} />
               <span>تحديث البيانات</span>
             </button>
-
-            {user.role === 'admin' && (
-              <>
-                <button
-                  type="button"
-                  onClick={handleCopyLink}
-                  className="min-h-[42px] inline-flex items-center gap-2 rounded-xl border border-slate-700/80 bg-[#0B1124]/80 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:border-violet-400/60 hover:text-white transition-colors whitespace-nowrap"
-                >
-                  {copied ? (
-                    <Check className="w-3.5 h-3.5 text-emerald-400" />
-                  ) : (
-                    <Copy className="w-3.5 h-3.5 text-violet-400" />
-                  )}
-                  <span>{copied ? 'تم نسخ رابط التسجيل' : 'نسخ رابط التسجيل'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onOpenPublicRegister}
-                  className="min-h-[42px] inline-flex items-center gap-2 rounded-xl bg-gradient-to-l from-violet-600 to-indigo-600 px-4 py-2 text-xs font-bold text-white hover:from-violet-500 hover:to-indigo-500 transition-all whitespace-nowrap shadow-sm shadow-violet-950/60"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>بوابة تسجيل الطلاب</span>
-                </button>
-              </>
-            )}
           </div>
         </div>
 

@@ -1,5 +1,4 @@
 import {
-  ArrowLeft,
   ArrowRight,
   CheckCircle2,
   Eye,
@@ -11,7 +10,6 @@ import {
   ShieldAlert,
   ShieldCheck,
   User,
-  UserPlus,
   Users,
 } from 'lucide-react';
 import React, {useState} from 'react';
@@ -23,9 +21,7 @@ import type {AuthUser} from '../types';
 interface Props {
   needsInitialSetup: boolean;
   centerName: string;
-  registrationOpen: boolean;
   onAuthSuccess: (user: AuthUser) => void;
-  onGoRegister: () => void;
 }
 
 type RecoveryTab = 'student' | 'staff' | 'admin';
@@ -33,9 +29,7 @@ type RecoveryTab = 'student' | 'staff' | 'admin';
 export const LoginPage: React.FC<Props> = ({
   needsInitialSetup,
   centerName,
-  registrationOpen,
   onAuthSuccess,
-  onGoRegister,
 }) => {
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
@@ -210,16 +204,6 @@ export const LoginPage: React.FC<Props> = ({
           </div>
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
             <PWAInstallButton compact />
-            {registrationOpen && !needsInitialSetup && (
-              <button
-                type="button"
-                onClick={onGoRegister}
-                className="inline-flex items-center gap-1.5 sm:gap-2 rounded-lg bg-violet-600 px-3 sm:px-4 py-2 text-xs font-semibold text-white hover:bg-violet-500 transition-colors whitespace-nowrap"
-              >
-                <UserPlus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                <span>تسجيل طالب جديد</span>
-              </button>
-            )}
           </div>
         </div>
       </header>
@@ -228,7 +212,7 @@ export const LoginPage: React.FC<Props> = ({
       <main className="flex-1 flex items-center justify-center px-3.5 sm:px-6 py-4 sm:py-6 lg:py-8">
         <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-6 lg:gap-7 items-stretch">
           {/* Right Identity Panel (Compact Mobile-First Hero) */}
-          <section className="lg:col-span-6 rounded-2xl border border-slate-800/90 bg-[#0D142B] p-4 sm:p-6 lg:p-7 flex flex-col justify-between">
+          <section className="lg:col-span-6 rounded-2xl border border-slate-800/90 bg-[#0D142B] p-4 sm:p-6 lg:p-7 flex flex-col justify-center">
             <div>
               <p className="text-[11px] sm:text-xs font-semibold text-violet-400 mb-1.5 sm:mb-2">
                 نظام إدارة تعليمية مجاني ومفتوح المصدر · الجنيه المصري (EGP)
@@ -237,7 +221,7 @@ export const LoginPage: React.FC<Props> = ({
                 إدارة الطلاب، حضور الـ QR، والاشتراكات الشهرية بدقة عالية
               </h1>
               <p className="mt-2.5 sm:mt-3 text-[13px] sm:text-sm text-slate-300 leading-relaxed">
-                منصة عربية متكاملة للمراكز التعليمية والمعلمين: تسجيل ذاتي للطلاب مع اعتماد الإدارة، توليد رقم تعريفي دائم وبطاقة QR لكل طالب، مسح الحضور بالكاميرا، ومتابعة المدفوعات الجزئية والتقارير المالية.
+                منصة عربية متكاملة للمراكز التعليمية والمعلمين: إدارة مركزية للطلاب والمجموعات، توليد رقم تعريفي دائم وبطاقة QR لكل طالب، مسح الحضور بالكاميرا، ومتابعة المدفوعات الجزئية والتقارير المالية.
               </p>
 
               <div className="mt-4 sm:mt-5 space-y-2.5 sm:space-y-3 border-t border-slate-800 pt-3.5 sm:pt-4">
@@ -245,10 +229,10 @@ export const LoginPage: React.FC<Props> = ({
                   <span className="font-mono-num text-[11px] font-semibold text-violet-400 mt-0.5 shrink-0">01</span>
                   <div>
                     <h2 className="text-[13px] sm:text-sm font-bold text-white leading-snug">
-                      تسجيل ذاتي واعتماد إداري دون SMS مدفوع
+                      إدارة مركزية لحسابات الطلاب دون SMS مدفوع
                     </h2>
                     <p className="text-xs text-slate-400 mt-0.5 leading-snug">
-                      يمنح النظام رقماً دائماً مثل ST-000001 ويُفعّل الحساب فور مراجعة الإدارة.
+                      يمنح النظام لكل طالب رقماً دائماً مثل ST-000001 وبطاقة QR معتمدة فور إضافته من الإدارة.
                     </p>
                   </div>
                 </div>
@@ -276,22 +260,6 @@ export const LoginPage: React.FC<Props> = ({
                 </div>
               </div>
             </div>
-
-            {registrationOpen && !needsInitialSetup && (
-              <div className="mt-4 sm:mt-6 pt-3.5 sm:pt-4 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs text-slate-400">
-                  هل أنت طالب جديد وترغب في الانضمام لمجموعة؟
-                </div>
-                <button
-                  type="button"
-                  onClick={onGoRegister}
-                  className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-bold text-violet-400 hover:text-violet-300 transition-colors whitespace-nowrap"
-                >
-                  <span>افتح نموذج التسجيل الذاتي</span>
-                  <ArrowLeft className="w-4 h-4" />
-                </button>
-              </div>
-            )}
           </section>
 
           {/* Left Auth / Setup / Recovery Form */}
@@ -688,7 +656,7 @@ export const LoginPage: React.FC<Props> = ({
                 </button>
 
                 <div className="pt-3 border-t border-slate-800 text-xs text-slate-400 leading-relaxed">
-                  حسابات الطلاب تُفعّل تلقائياً فور موافقة الإدارة على طلب التسجيل. يمكنك تسجيل الدخول بكود الطالب الدائم أو رقم هاتفك المسجل.
+                  يتم إنشاء وتفعيل حسابات الطلاب من خلال إدارة المركز. يمكنك تسجيل الدخول بكود الطالب الدائم أو رقم هاتفك المسجل.
                 </div>
               </form>
             )}

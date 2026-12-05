@@ -101,7 +101,6 @@ export default function App() {
   const [centerName, setCenterName] = useState('Scan & Pay');
   const [currencyLabel, setCurrencyLabel] = useState('ج.م');
   const [receiptFooter, setReceiptFooter] = useState('شكراً لتعاونكم — يحتفظ بهذا الإيصال للمراجعة.');
-  const [registrationOpen, setRegistrationOpen] = useState(true);
 
   const [user, setUser] = useState<AuthUser | null>(null);
   const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
@@ -116,13 +115,11 @@ export default function App() {
       needsInitialSetup: boolean;
       centerName: string;
       currencyLabel: string;
-      registrationOpen: boolean;
     }>('/api/auth/status', {skipAuth: true})
       .then((res) => {
         setNeedsInitialSetup(res.needsInitialSetup);
         setCenterName(normalizeBrandName(res.centerName));
         setCurrencyLabel(res.currencyLabel || 'ج.م');
-        setRegistrationOpen(res.registrationOpen);
       })
       .catch(() => {})
       .finally(() => setBootLoading(false));
@@ -153,7 +150,6 @@ export default function App() {
         }
         if (res.settings.currency_label) setCurrencyLabel(res.settings.currency_label);
         if (res.settings.receipt_footer) setReceiptFooter(res.settings.receipt_footer);
-        if (res.settings.registration_open) setRegistrationOpen(res.settings.registration_open === '1');
       })
       .catch(() => {});
   };
@@ -185,16 +181,11 @@ export default function App() {
     setUser((prev) => (prev ? {...prev, subscription: sub} : prev));
   };
 
-  const navigateRoute = (mode: 'app' | 'register', tenantSlug?: string) => {
-    const slugQuery =
-      mode === 'register' && tenantSlug && tenantSlug !== 'default' && tenantSlug !== 'main_tenant'
-        ? `?tenant=${encodeURIComponent(tenantSlug)}`
-        : '';
-    const targetPath = mode === 'register' ? `/register${slugQuery}` : '/';
-    if (`${window.location.pathname}${window.location.search}` !== targetPath) {
-      window.history.pushState({}, '', targetPath);
+  const navigateToLogin = () => {
+    if (`${window.location.pathname}${window.location.search}` !== '/') {
+      window.history.pushState({}, '', '/');
     }
-    setRouteMode(mode);
+    setRouteMode('app');
   };
 
   const handleLogout = async () => {
@@ -260,11 +251,11 @@ export default function App() {
     );
   }
 
-  // Public Student Self-Registration Page
+  // Direct /register URL -> Blocked Self-Registration Notice
   if (routeMode === 'register') {
     return (
       <>
-        <PublicRegisterPage onBackToLogin={() => navigateRoute('app')} />
+        <PublicRegisterPage onBackToLogin={navigateToLogin} />
         <OfflineIndicator />
       </>
     );
@@ -277,12 +268,10 @@ export default function App() {
         <LoginPage
           needsInitialSetup={needsInitialSetup}
           centerName={centerName}
-          registrationOpen={registrationOpen}
           onAuthSuccess={(loggedInUser) => {
             setNeedsInitialSetup(false);
             setUser(loggedInUser);
           }}
-          onGoRegister={() => navigateRoute('register')}
         />
         <OfflineIndicator />
       </>
@@ -623,7 +612,6 @@ export default function App() {
                   user={user}
                   currencyLabel={currencyLabel}
                   onNavigate={handleSelectSection}
-                  onOpenPublicRegister={() => navigateRoute('register', user.tenant_slug)}
                 />
               )}
               {activeSection === 'registrations' && user.role === 'admin' && (

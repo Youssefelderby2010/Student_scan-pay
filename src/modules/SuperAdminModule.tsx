@@ -2,9 +2,7 @@ import {
   AlertTriangle,
   Building2,
   CalendarPlus,
-  Check,
   CheckCircle2,
-  Copy,
   CreditCard,
   Eye,
   KeyRound,
@@ -109,7 +107,6 @@ export const SuperAdminModule: React.FC = () => {
   const [selectedTenantId, setSelectedTenantId] = useState<string | null>(null);
   const [tenantDetail, setTenantDetail] = useState<TenantDetailResponse | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
-  const [copiedSlug, setCopiedSlug] = useState(false);
 
   // Edit tenant fields inside detail
   const [editName, setEditName] = useState('');
@@ -1444,31 +1441,6 @@ export const SuperAdminModule: React.FC = () => {
                       {tenantDetail.subscription.days_remaining} يوم
                     </div>
                   </div>
-                </div>
-
-                {/* Copy Tenant Public Register URL */}
-                <div className="rounded-xl border border-slate-800 bg-[#080E20] p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="min-w-0">
-                    <span className="text-slate-400 block text-[11px]">رابط التسجيل الذاتي للطلاب لهذه المؤسسة:</span>
-                    <span dir="ltr" className="font-mono-num text-sky-300 break-all">
-                      {`${window.location.origin}/register?tenant=${encodeURIComponent(tenantDetail.tenant.slug)}`}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const url = `${window.location.origin}/register?tenant=${encodeURIComponent(
-                        tenantDetail.tenant.slug
-                      )}`;
-                      navigator.clipboard?.writeText(url).catch(() => {});
-                      setCopiedSlug(true);
-                      setTimeout(() => setCopiedSlug(false), 2000);
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0F172E] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:border-violet-500/50"
-                  >
-                    {copiedSlug ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copiedSlug ? 'تم النسخ' : 'نسخ الرابط'}</span>
-                  </button>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-5">

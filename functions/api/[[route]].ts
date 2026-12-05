@@ -706,7 +706,7 @@ function buildSeedTenantDefaultSettingsStmts(
     ['currency_label', 'ج.م'],
     ['default_monthly_fee', '300'],
     ['receipt_footer', 'شكراً لتعاونكم — Scan & Pay'],
-    ['registration_open', '1'],
+    ['registration_open', '0'],
   ];
   return defaults.map(([k, v]) =>
     db
@@ -1275,10 +1275,9 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         status: 'active' as const,
       };
       const adminRow = await db.prepare(`SELECT COUNT(*) as c FROM users WHERE role = 'admin'`).first<{c: number}>();
-      const [rawCenterName, currencyLabel, regOpen] = await Promise.all([
+      const [rawCenterName, currencyLabel] = await Promise.all([
         getSetting(db, 'center_name', targetTenant.name || 'Scan & Pay', targetTenant.id, caps),
         getSetting(db, 'currency_label', 'ج.م', targetTenant.id, caps),
-        getSetting(db, 'registration_open', '1', targetTenant.id, caps),
       ]);
       const centerName =
         !rawCenterName || /^(student\s+scan\s*&\s*pay|arqam|arqm|أرقام)$/i.test(rawCenterName.trim())
@@ -1290,7 +1289,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         hasEnvAdminPassword: hasEnv,
         centerName,
         currencyLabel,
-        registrationOpen: regOpen === '1',
+        registrationOpen: false,
         tenantSlug: targetTenant.slug,
       });
     }
@@ -1674,180 +1673,28 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
     }
 
     // =======================================================================
-    // 2. PUBLIC STUDENT SELF-REGISTRATION (TENANT-SCOPED BY ID OR SLUG)
+    // 2. PUBLIC STUDENT SELF-REGISTRATION — PERMANENTLY DISABLED
     // =======================================================================
     if (path === '/public/registration-options' && method === 'GET') {
-      const targetTenant = await resolvePublicTenant(db, url.searchParams.get('tenant') || 'default', caps);
-      if (!targetTenant) {
-        return json({error: 'المؤسسة غير موجودة.'}, 404);
-      }
-      const subState = await evaluateTenantSubscription(db, targetTenant.id, caps);
-      if (subState.is_blocked) {
-        return json({
+      return json(
+        {
+          error: 'التسجيل الذاتي للطلاب غير متاح حالياً. يرجى التواصل مع إدارة المركز لتسجيل حسابك.',
+          code: 'SELF_REGISTRATION_DISABLED',
           registrationOpen: false,
-          blocked: true,
-          centerName: targetTenant.name,
-          tenantSlug: targetTenant.slug,
-          currencyLabel: 'ج.م',
           teachers: [],
           groups: [],
-          error: 'التسجيل غير متاح حالياً لأن اشتراك هذه المؤسسة منتهٍ أو متوقف مؤقتاً.',
-        });
-      }
-      const [regOpen, centerName, currencyLabel, teachersRes, groupsRes] = await Promise.all([
-        getSetting(db, 'registration_open', '1', targetTenant.id, caps),
-        getSetting(db, 'center_name', targetTenant.name, targetTenant.id, caps),
-        getSetting(db, 'currency_label', 'ج.م', targetTenant.id, caps),
-        db
-          .prepare(`SELECT id, teacher_code, full_name, subject FROM teachers WHERE tenant_id = ? AND status = 'active' ORDER BY full_name ASC`)
-          .bind(targetTenant.id)
-          .all(),
-        db
-          .prepare(
-            `SELECT g.id, g.name, g.teacher_id, t.full_name as teacher_name, g.stage, g.grade,
-                    g.days_of_week, g.start_time, g.end_time, g.monthly_fee, g.max_capacity,
-                    (SELECT COUNT(*) FROM student_groups sg WHERE sg.group_id = g.id AND sg.tenant_id = g.tenant_id AND sg.status = 'active') as enrolled_count
-             FROM groups g
-             JOIN teachers t ON t.id = g.teacher_id AND t.tenant_id = g.tenant_id
-             WHERE g.tenant_id = ? AND g.status = 'active' AND t.status = 'active'
-             ORDER BY g.stage ASC, g.grade ASC, g.name ASC`
-          )
-          .bind(targetTenant.id)
-          .all(),
-      ]);
-      return json({
-        registrationOpen: regOpen === '1',
-        centerName,
-        tenantSlug: targetTenant.slug,
-        currencyLabel,
-        teachers: teachersRes.results,
-        groups: groupsRes.results,
-      });
+        },
+        403
+      );
     }
 
     if (path === '/public/register' && method === 'POST') {
-      const body = await readJsonBody(request);
-      const targetTenant = await resolvePublicTenant(db, body.tenant_slug || url.searchParams.get('tenant') || 'default', caps);
-      if (!targetTenant) {
-        return json({error: 'المؤسسة المحددة غير موجودة.'}, 404);
-      }
-      const pubTenantId = targetTenant.id;
-      const subState = await evaluateTenantSubscription(db, pubTenantId, caps);
-      if (subState.is_blocked) {
-        return json({error: 'عذراً، التسجيل متوقف مؤقتاً لهذه المؤسسة حتى يتم تجديد الاشتراك.'}, 402);
-      }
-      if ((await getSetting(db, 'registration_open', '1', pubTenantId, caps)) !== '1') {
-        return json({error: 'التسجيل الذاتي مغلق حالياً من قبل الإدارة.'}, 403);
-      }
-      const fullName = cleanText(body.full_name, 140);
-      const phone = normalizePhone(body.phone);
-      const parentPhone = normalizePhone(body.parent_phone);
-      const stage = cleanText(body.stage, 80);
-      const grade = cleanText(body.grade, 80);
-      const schoolName = cleanText(body.school_name, 140);
-      const address = cleanText(body.address, 200);
-      const preferredTeacherId = body.preferred_teacher_id ? Number(body.preferred_teacher_id) : null;
-      const preferredGroupId = body.preferred_group_id ? Number(body.preferred_group_id) : null;
-      const consentAccepted = Boolean(body.consent_accepted);
-      const password = typeof body.password === 'string' ? body.password : '';
-
-      if (fullName.length < 4) return json({error: 'يرجى إدخال الاسم العربي الثلاثي أو الرباعي بشكل صحيح.'}, 400);
-      if (!isValidPhone(phone)) return json({error: 'رقم هاتف الطالب غير صحيح. يرجى إدخال رقم موبايل صحيح.'}, 400);
-      if (!isValidPhone(parentPhone)) return json({error: 'رقم هاتف ولي الأمر غير صحيح. يرجى إدخال رقم موبايل صحيح.'}, 400);
-      if (!stage || !grade) return json({error: 'يرجى اختيار المرحلة الدراسية والصف الدراسي.'}, 400);
-      if (!consentAccepted) return json({error: 'يجب الموافقة على إقرار صحة البيانات قبل تأكيد التسجيل.'}, 400);
-      if (password.length < 6) return json({error: 'يرجى اختيار كلمة مرور لحساب الطالب (6 أحرف على الأقل).'}, 400);
-
-      // Verify preferred teacher/group belong to this tenant
-      if (preferredTeacherId) {
-        const tOk = await db
-          .prepare('SELECT id FROM teachers WHERE id = ? AND tenant_id = ?')
-          .bind(preferredTeacherId, pubTenantId)
-          .first();
-        if (!tOk) return json({error: 'المعلم المختار غير تابع لهذه المؤسسة.'}, 400);
-      }
-      if (preferredGroupId) {
-        const gOk = await db
-          .prepare('SELECT id FROM groups WHERE id = ? AND tenant_id = ?')
-          .bind(preferredGroupId, pubTenantId)
-          .first();
-        if (!gOk) return json({error: 'المجموعة المختارة غير تابعة لهذه المؤسسة.'}, 400);
-      }
-
-      let photoData = '';
-      try {
-        photoData = validatePhotoDataUrl(body.photo_data);
-      } catch (e: unknown) {
-        return json({error: e instanceof Error ? e.message : 'صورة غير صالحة.'}, 400);
-      }
-
-      const existingPhone = await db
-        .prepare('SELECT id, student_code, status, tenant_id FROM students WHERE phone = ?')
-        .bind(phone)
-        .first<{id: number; student_code: string; status: string; tenant_id: string | number}>();
-      if (existingPhone) {
-        const msg =
-          normalizeTenantId(existingPhone.tenant_id, caps.defaultTenantId) === pubTenantId
-            ? existingPhone.status === 'pending'
-              ? `لديك طلب تسجيل سابق قيد المراجعة بكود ${existingPhone.student_code}.`
-              : `رقم الهاتف مسجل بالفعل في النظام بكود ${existingPhone.student_code}.`
-            : 'رقم الهاتف مسجل مسبقاً في المنصة. يرجى استخدام رقم آخر أو مراجعة الإدارة.';
-        return json({error: msg}, 409);
-      }
-
-      const existingSame = await db
-        .prepare('SELECT id, student_code FROM students WHERE tenant_id = ? AND full_name = ? AND parent_phone = ?')
-        .bind(pubTenantId, fullName, parentPhone)
-        .first<{id: number; student_code: string}>();
-      if (existingSame) {
-        return json({error: `يوجد تسجيل مطابق بالفعل لهذا الطالب ورقم ولي الأمر (${existingSame.student_code}).`}, 409);
-      }
-
-      const studentCode = await nextD1Code(db, 'student');
-      const qrToken = generateQrToken();
-      const passHash = await hashPasswordWeb(password);
-
-      const ins = await db
-        .prepare(
-          `INSERT INTO students (
-            tenant_id, student_code, qr_token, full_name, phone, parent_phone,
-            stage, grade, school_name, address, photo_data, status, consent_accepted
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1)`
-        )
-        .bind(pubTenantId, studentCode, qrToken, fullName, phone, parentPhone, stage, grade, schoolName, address, photoData)
-        .run();
-      const studentId = ins.meta.last_row_id;
-
-      await db.batch([
-        db
-          .prepare(`INSERT INTO users (tenant_id, username, full_name, phone, password_hash, role, student_id, status) VALUES (?, ?, ?, ?, ?, 'student', ?, 'pending')`)
-          .bind(pubTenantId, studentCode, fullName, phone, passHash, studentId),
-        db
-          .prepare(`INSERT INTO student_registration_requests (tenant_id, student_id, preferred_teacher_id, preferred_group_id, status) VALUES (?, ?, ?, ?, 'pending')`)
-          .bind(pubTenantId, studentId, preferredTeacherId, preferredGroupId),
-        db
-          .prepare(`INSERT INTO notifications (tenant_id, recipient_role, title, message, type, related_entity, related_id) VALUES (?, 'admin', 'طلب تسجيل طالب جديد', ?, 'registration', 'student', ?)`)
-          .bind(pubTenantId, `قام الطالب ${fullName} بالتسجيل (${studentCode}) وبانتظار موافقة الإدارة.`, studentId),
-      ]);
-
-      await writeAuditLog(db, {
-        tenantId: pubTenantId,
-        action: 'STUDENT_SELF_REGISTERED',
-        entityType: 'student',
-        entityId: studentId,
-        details: {studentCode, fullName, phone},
-        ipAddress: ip,
-      });
-
       return json(
         {
-          student_id: studentId,
-          student_code: studentCode,
-          status: 'pending',
-          message:
-            'تم استلام طلب التسجيل بنجاح وتوليد رقمك التعريفي الدائم. لا يتم إرسال رسائل SMS، وحسابك الآن قيد المراجعة وسيتم تفعيله فور موافقة الإدارة.',
+          error: 'التسجيل الذاتي للطلاب غير متاح حالياً. يرجى التواصل مع إدارة المركز لتسجيل حسابك.',
+          code: 'SELF_REGISTRATION_DISABLED',
         },
-        201
+        403
       );
     }
 
@@ -5678,7 +5525,7 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
       if (!settings.center_name) settings.center_name = user.tenant_name || 'Scan & Pay';
       if (!settings.currency_label) settings.currency_label = 'ج.م';
       if (!settings.default_monthly_fee) settings.default_monthly_fee = '300';
-      if (!settings.registration_open) settings.registration_open = '1';
+      settings.registration_open = '0';
       return json({settings, tenantSlug: user.tenant_slug});
     }
 
@@ -5692,7 +5539,6 @@ export const onRequest = async (context: CFContext): Promise<Response> => {
         'currency_label',
         'default_monthly_fee',
         'receipt_footer',
-        'registration_open',
       ];
       const rawBody = await readJsonBody(request);
       const body =
